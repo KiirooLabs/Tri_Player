@@ -1,0 +1,88 @@
+#include "core/log.h"
+#include <windows.h>
+#include <stdarg.h>
+#include <stdio.h>
+
+#define LOG_LINES    512
+#define LOG_LINE_LEN 480
+
+static CRITICAL_SECTION g_cs;
+static volatile LONG g_ready;
+static volatile LONG g_enabled;
+static char     g_path[260];
+static char     g_ring[LOG_LINES][LOG_LINE_LEN];
+static unsigned g_head, g_tail;
+
+void app_log_init(const char *path) {
+    if (InterlockedCompareExchange(&g_ready, 0, 0)) return;
+    InitializeCriticalSection(&g_cs);
+    snprintf(g_path, sizeof g_path, "%s", path ? path : "tri_player.log");
+    g_head = g_tail = 0;
+    InterlockedExchange(&g_enabled, 0); /* Always start with logging off. */
+    InterlockedExchange(&g_ready, 1);
+}
+
+int app_log_is_enabled(void) {
+    return InterlockedCompareExchange(&g_ready, 0, 0) &&
+           InterlockedCompareExchange(&g_enabled, 0, 0);
+}
+
+void app_log_set_enabled(int enabled) {
+    if (!InterlockedCompareExchange(&g_ready, 0, 0)) return;
+
+    EnterCriticalSection(&g_cs);
+    InterlockedExchange(&g_enabled, enabled ? 1 : 0);
+    if (!enabled) {
+        /* Discard anything waiting in memory; disabled means no more log output. */
+        g_tail = g_head;
+    }
+    LeaveCriticalSection(&g_cs);
+}
+
+void app_log_write(const char *tag, const char *fmt, ...) {
+    if (!app_log_is_enabled()) return;
+
+    char msg[400];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof msg, fmt, ap);
+    va_end(ap);
+
+    EnterCriticalSection(&g_cs);
+    /* Recheck after acquiring the lock so a concurrent disable discards this message. */
+    if (InterlockedCompareExchange(&g_enabled, 0, 0) && g_head - g_tail < LOG_LINES) {
+        snprintf(g_ring[g_head % LOG_LINES], LOG_LINE_LEN, "[%lu] [%s] %s",
+                 (unsigned long)GetTickCount(), tag ? tag : "app", msg);
+        g_head++;
+    }
+    LeaveCriticalSection(&g_cs);
+}
+
+void app_log_flush(void) {
+    if (!app_log_is_enabled()) return;
+
+    EnterCriticalSection(&g_cs);
+    if (InterlockedCompareExchange(&g_enabled, 0, 0) && g_tail != g_head) {
+        FILE *f = fopen(g_path, "a");
+        if (f) {
+            while (g_tail != g_head) {
+                fprintf(f, "%s\n", g_ring[g_tail % LOG_LINES]);
+                g_tail++;
+            }
+            fclose(f);
+        }
+    }
+    LeaveCriticalSection(&g_cs);
+}
+
+void app_log_shutdown(void) {
+    if (!InterlockedCompareExchange(&g_ready, 0, 0)) return;
+
+    app_log_flush();
+    EnterCriticalSection(&g_cs);
+    InterlockedExchange(&g_enabled, 0);
+    g_tail = g_head;
+    InterlockedExchange(&g_ready, 0);
+    LeaveCriticalSection(&g_cs);
+    DeleteCriticalSection(&g_cs);
+}

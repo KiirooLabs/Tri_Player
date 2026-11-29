@@ -1,0 +1,14 @@
+build/
+.vs/
+*.log
+keon2_calib*.csv
+third_party/*
+!third_party/README.md
+!third_party/mpv/
+third_party/mpv/*
+!third_party/mpv/README.md
+# per-user runtime state
+imgui.ini
+devices.ini
+bookmarks.txt
+browser_bookmarks.txt
