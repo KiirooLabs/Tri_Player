@@ -1,3 +1,6 @@
+
+[![Watch the Tri_Player Beta Trailer](docs/images/Tri_Player_Trailer.jpg)](https://youtu.be/1x-h-0DUp2Q)
+
 # Tri_Player
 
 A Windows desktop media player with optional OpenXR (SteamVR) headset output, an embedded web Browser panel, and BLE control of Kiiroo devices (Keon 2, PowerBlow R1, PowerShot). It plays funscript-scripted video, can derive PowerShot output from the video itself, and accepts live position input from a local Buttplug client.
