@@ -155,6 +155,9 @@ Tri_Player application code is licensed under the **GNU General Public License v
 
 Third-party components are subject to their own licenses and notices, summarized in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Their applicable license texts and copyright notices must be preserved.
 
+Tri_Player is an independent Windows media player and VR companion for Kiiroo-compatible devices, maintained by KiirooLabs.
+This project is separate from the Nintendo Switch homebrew application TriPlayer by tallbl0nde. The two projects are independently developed and are not affiliated with one another.
+
 ### libmpv package and bundled dependencies
 
 Tri_Player uses the Windows x64 libmpv package published at [ben-ic/libmpv-win64](https://github.com/ben-ic/libmpv-win64), specifically the `v0.41.0-da4789c-static` release.
