@@ -71,7 +71,7 @@ repository contains an Apache-2.0 `LICENSE` file.
   `vrcore/*_public.cpp` helpers) and headers are built, statically, into the
   separate `Tri_Player_SteamVR_Keyboard` executable. That build also compiles
   the SDK's bundled `jsoncpp.cpp`, which carries its own license notice in the
-  file header; retain it. `Tri_Player_Desktop` itself does not link OpenVR.
+  file header; retain it. `Tri_Player` itself does not link OpenVR.
 
 ## libmpv and its Windows package
 

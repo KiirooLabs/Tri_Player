@@ -1,3 +1,91 @@
+/*
+ * browser/cdp_client.h - Asynchronous Chrome DevTools Protocol transport and page control.
+ *
+ * DESIGN / WHY A WORKER-DRIVEN CDP CLIENT
+ * --------------------------------------
+ * Chrome's DevTools endpoint is HTTP plus WebSocket traffic. Performing discovery,
+ * polling, navigation, or screencast commands in the ImGui frame loop would make
+ * rendering wait on local network/process timing. This client owns that traffic on
+ * a worker and exposes non-blocking requests/state queries to the UI. It also stays
+ * separate from chrome_launcher: one manages the process/window, this one manages
+ * the page protocol and session.
+ *
+ * DATA TYPES
+ * ----------
+ * CdpFocusedEditableField is a snapshot of the focused top-level page input/textarea:
+ * editable/password/multiline flags, visible value, and selection range. Selection
+ * offsets are UTF-8 byte offsets, not UTF-16 code units or ImGui character indices.
+ * CdpFocusedEditableCallback is invoked when the asynchronous query completes; do
+ * not assume it runs inline with the original request.
+ *
+ * WORKER LIFECYCLE AND STATE
+ * --------------------------
+ * cdp_client_start(profile_directory)
+ *   Starts discovery and the CDP worker for the dedicated Chrome profile. Returns
+ *   whether startup could be initiated; connection/page readiness arrives later.
+ *
+ * cdp_client_stop()
+ *   Stops the worker and releases protocol/session resources. Call before destroying
+ *   state captured by callbacks or shutting down the Browser presentation.
+ *
+ * cdp_client_close_browser()
+ *   Requests a graceful Chrome shutdown through CDP. The process Job object remains
+ *   the launcher-level fallback if Chrome does not exit normally.
+ *
+ * cdp_client_is_running(), is_connected(), is_page_ready(), and is_loading()
+ *   Expose different lifecycle states: worker alive, DevTools connected, usable page
+ *   session attached, and current navigation/loading state. Do not collapse these
+ *   into one boolean; a running worker does not guarantee a ready page.
+ *
+ * VIEWPORT / CAPTURE COORDINATION
+ * -------------------------------
+ * cdp_client_get_viewport_size() and cdp_client_get_viewport_metrics() query the
+ * actual Chrome page viewport; the latter also returns CSS dimensions and DPR.
+ * cdp_client_get_capture_size() returns the current maximum screencast raster size.
+ *
+ * cdp_client_match_viewport_to_size(physical_width, physical_height) coordinates
+ * with chrome_launcher to resize the native Chrome window until the actual page
+ * viewport matches the panel's physical pixel size. cdp_client_is_viewport_matched()
+ * confirms the match. This intentionally resizes the real browser window instead
+ * of applying a device-metrics emulation override, so captured pixels correspond
+ * to what the native Chrome window actually displays.
+ *
+ * NAVIGATION AND INPUT
+ * --------------------
+ * cdp_client_navigate(), go_back(), go_forward(), and reload() enqueue ordinary
+ * page navigation commands. dispatch_mouse_event() and dispatch_key_event() send
+ * input events in page coordinates; insert_text() sends text through CDP's input
+ * path. These are asynchronous protocol operations, not direct DOM calls.
+ *
+ * FOCUSED EDITABLE / SOFTWARE KEYBOARD
+ * -----------------------------------
+ * cdp_client_query_focused_editable(callback) asynchronously inspects the focused
+ * top-level input/textarea and retains the matching DOM element in the page. This
+ * pinning lets a separate SteamVR keyboard keep editing the original field even if
+ * the overlay steals native focus. Password fields are identified separately so
+ * their contents are not treated as ordinary mirrored text.
+ *
+ * cdp_client_update_focused_editable(text, caret_utf8_bytes, commit) updates the
+ * retained field, restores the caret from a UTF-8 byte offset, and dispatches a
+ * bubbling input event so framework-controlled fields (such as React) observe it.
+ * commit optionally emits a change event. cdp_client_press_enter_on_focused_editable()
+ * sends a real CDP Enter key down/up pair so native page keyboard/form handlers run.
+ *
+ * SCREENCAST CONTROL
+ * ------------------
+ * cdp_client_set_capture_size(width, height) changes the maximum screencast raster
+ * dimensions and restarts the screencast if required. It does not resize the native
+ * page viewport. cdp_client_set_screencast_active(enabled) requests/ends screencast
+ * activity based on Browser visibility; stopping is requested asynchronously so
+ * the UI thread does not join a capture worker.
+ *
+ * IMPORTANT CONTRACTS
+ * -------------------
+ * - Never block the render thread on HTTP/WebSocket work.
+ * - Keep session-sensitive callbacks valid until cdp_client_stop() has completed.
+ * - CSS viewport sizing and maximum screencast output size are separate controls.
+ * - Caret/selection offsets crossing this interface are UTF-8 byte offsets.
+ */
 #ifndef TRI_PLAYER_CDP_CLIENT_H
 #define TRI_PLAYER_CDP_CLIENT_H
 
@@ -10,8 +98,8 @@ struct CdpFocusedEditableField
     bool editable = false;
     bool password = false;
     bool multiline = false;
+
     std::string value;
-    // UTF-8 byte offsets corresponding to the DOM selection/caret.
     std::uint32_t selection_start = 0;
     std::uint32_t selection_end = 0;
 };
@@ -19,11 +107,8 @@ struct CdpFocusedEditableField
 using CdpFocusedEditableCallback =
     std::function<void(const CdpFocusedEditableField&)>;
 
-// Starts the CDP worker. Discovery, HTTP polling and WebSocket I/O all happen
-// off the UI thread. profile_directory is Chrome's user-data directory.
 bool cdp_client_start(const std::wstring& profile_directory);
 void cdp_client_stop(void);
-// Requests a graceful Chrome shutdown over CDP before the process Job is used as fallback.
 bool cdp_client_close_browser(void);
 
 bool cdp_client_is_running(void);
@@ -31,17 +116,11 @@ bool cdp_client_is_connected(void);
 bool cdp_client_is_page_ready(void);
 bool cdp_client_is_loading(void);
 bool cdp_client_get_viewport_size(int* width, int* height);
-// Current top-level page CSS viewport and device-pixel ratio, measured in Chrome.
 bool cdp_client_get_viewport_metrics(int* css_width, int* css_height, double* device_pixel_ratio);
-// Maximum raster dimensions currently requested for Page.startScreencast.
 void cdp_client_get_capture_size(int* width, int* height);
-// Resizes the native Chrome window so its real page viewport matches the Browser
-// panel's physical pixel dimensions. This never applies a device-metrics override.
 bool cdp_client_match_viewport_to_size(int physical_width, int physical_height);
-// True only after Chrome reports a real page viewport matching these physical pixels.
 bool cdp_client_is_viewport_matched(int physical_width, int physical_height);
 
-// Navigation and input primitives are used by the Browser panel toolbar and page.
 bool cdp_client_navigate(const std::string& url);
 bool cdp_client_go_back(void);
 bool cdp_client_go_forward(void);
@@ -54,20 +133,12 @@ bool cdp_client_dispatch_key_event(const char* type, const char* key,
                                    const char* code, int virtual_key_code,
                                    int modifiers, bool auto_repeat = false);
 bool cdp_client_insert_text(const std::string& text);
-// Queries the currently focused top-level-page input/textarea asynchronously.
-// The matching element is retained in the page until the next query/navigation
-// so software-keyboard updates continue targeting it even if overlay focus moves.
 bool cdp_client_query_focused_editable(CdpFocusedEditableCallback callback);
-// Replaces the retained text field value and emits a bubbling input event so
-// framework-controlled fields (for example React) observe the edit.
 bool cdp_client_update_focused_editable(const std::string& text,
                                         std::uint32_t caret_utf8_bytes,
                                         bool commit = false);
-// Sends a real CDP Enter key press to the retained single-line input element.
+
 bool cdp_client_press_enter_on_focused_editable(void);
-// Sets the maximum raster size for Page.startScreencast. This deliberately
-// does not emulate or resize Chrome's native page viewport: the screencast must
-// capture the complete content area that is actually visible in Chrome.
 bool cdp_client_set_capture_size(int width, int height);
 void cdp_client_set_screencast_active(bool enabled);
 

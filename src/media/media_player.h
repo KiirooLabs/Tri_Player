@@ -1,3 +1,84 @@
+/*
+ * media/media_player.h - libmpv playback, OpenGL source texture, and analysis readback API.
+ *
+ * DESIGN / WHY libmpv IS WRAPPED HERE
+ * ----------------------------------
+ * The UI and VR renderer need playback state and a decoded video texture, not direct
+ * ownership of mpv handles, render contexts, event queues, audio-device properties,
+ * or GPU readback objects. This wrapper concentrates those details behind one API
+ * and keeps libmpv-specific synchronization out of UI/device code. The native source
+ * texture is also kept separate from the optional desktop VR projection preview so
+ * OpenXR can consume the original frame at the correct resolution.
+ *
+ * DATA TYPES
+ * ----------
+ * MediaPlayerState is the playback/status view (availability, load/pause/mute state,
+ * time/duration, volume/FPS, dimensions, source texture, codec, filename, and error).
+ * `media_player_get_state()` returns a reference to the live state; use it only in
+ * the context/thread where the live state is valid. `media_player_get_state_snapshot()`
+ * returns a copy intended for worker-thread polling.
+ *
+ * MediaAudioOutput carries the mpv device identifier and a display description. Pass
+ * the identifier back unchanged when selecting an output.
+ *
+ * MediaAnalysisFrameTag records frame index, media timestamp, and FPS at the instant
+ * a GPU readback is queued. It ensures the analysis result is associated with the
+ * pixels' original media time rather than the later time when transfer completes.
+ *
+ * INITIALIZATION / FRAME INTEGRATION
+ * ----------------------------------
+ * media_player_initialize() creates the mpv instance and GL render/readback resources.
+ * It must run with the intended OpenGL context current. media_player_shutdown() releases
+ * mpv and GPU resources and must follow the final use of its texture/readback interface.
+ *
+ * media_player_update() processes mpv events and refreshes published playback state.
+ * media_player_render(width, height) drives the mpv render context for the current
+ * frame and updates the video render target. media_player_report_swap() tells mpv the
+ * application has presented/swapped the frame; keep this tied to the actual swap path.
+ *
+ * media_player_get_source_texture(width, height) returns the native-resolution decoded
+ * source texture and its current render-target size. The texture is owned by this
+ * module and must not be deleted by the UI or OpenXR caller.
+ *
+ * DESKTOP VR PREVIEW CONTROLS
+ * --------------------------
+ * media_player_set_vr_preview_enabled() / media_player_vr_preview_enabled() control
+ * the desktop side-by-side projection preview. media_player_set_vr_preview_suppressed()
+ * hides only that desktop projection pass while OpenXR is presenting to the headset;
+ * the native source texture remains available to the headset renderer.
+ * media_player_set_vr_preview_view() forwards yaw, pitch, and camera FOV to the preview.
+ *
+ * GPU READBACK FOR POWERSHOT ANALYSIS
+ * ----------------------------------
+ * media_player_get_analysis_frame() performs a synchronous RGBA readback and may block
+ * on the GPU. It is the compatibility fallback when asynchronous PBO/fence support is
+ * not available or has failed.
+ *
+ * media_player_analysis_readback_is_async() reports whether PBO/fence readback is usable.
+ * media_player_queue_analysis_readback(width, height, tag) queues a GPU-to-PBO transfer
+ * without waiting; it can return false when no slot is free or readback is unavailable.
+ * media_player_take_analysis_frame(rgba, capacity, tag_out) non-blockingly collects a
+ * finished transfer and returns the newest completed frame, dropping older completions.
+ * media_player_discard_analysis_readbacks() invalidates in-flight frames after pause,
+ * seek, media replacement, or a disconnected analysis device.
+ *
+ * PLAYBACK / AUDIO CONTROLS
+ * -------------------------
+ * media_player_open(path) loads a media file; set_paused() changes pause state; stop()
+ * stops and unloads; seek() changes media time; set_volume() and set_muted() update audio.
+ * media_player_get_control_revision() increments on explicit user/app play-state commands
+ * and is used by VR menu auto-pause logic to avoid overriding a newer user action.
+ *
+ * media_player_get_audio_outputs() enumerates available mpv outputs;
+ * media_player_get_audio_output() reads the selected identifier; and
+ * media_player_set_audio_output() selects an identifier (with "auto" for system default).
+ *
+ * THREAD / GPU CONTRACTS
+ * ----------------------
+ * OpenGL render-target creation, texture access, and all PBO/fence readback operations
+ * belong to the thread that owns the GL context. Do not move these calls to a device or
+ * analysis worker. Prefer the snapshot API when another thread needs playback state.
+ */
 #ifndef TRI_PLAYER_MEDIA_PLAYER_H
 #define TRI_PLAYER_MEDIA_PLAYER_H
 
@@ -25,17 +106,15 @@ struct MediaPlayerState
     char error[256] = {};
 };
 
-// An available libmpv audio output.
 struct MediaAudioOutput
 {
-    std::string name;        // mpv audio-device identifier (pass back unchanged when selecting)
-    std::string description; // Human-readable output name
+    std::string name;
+    std::string description;
 };
 
-// Metadata captured when an analysis readback is queued and handed back when it completes,
-// so the analysis worker sees the video time the pixels actually came from.
 struct MediaAnalysisFrameTag
 {
+
     long long frame_index = -1;
     double media_seconds = 0.0;
     double fps = 30.0;
@@ -46,46 +125,29 @@ void media_player_shutdown(void);
 void media_player_set_logging_enabled(bool enabled);
 void media_player_update(void);
 void media_player_render(int width, int height);
-// Returns the decoded source texture (not the desktop projection-preview texture) and its actual
-// render-target size. Must be called on the OpenGL context thread.
+
 unsigned int media_player_get_source_texture(int* width, int* height);
-// Desktop VR preview: render the decoded video at native resolution, then project it into a
-// side-by-side two-eye desktop view. GL work remains on the UI/render thread.
 void media_player_set_vr_preview_enabled(bool enabled);
 bool media_player_vr_preview_enabled(void);
-// Suppress only the desktop projection pass while OpenXR is presenting to the headset.
-// The native-resolution source texture remains enabled for headset rendering.
 void media_player_set_vr_preview_suppressed(bool suppressed);
 void media_player_set_vr_preview_view(float yaw_degrees, float pitch_degrees, float camera_fov_degrees);
-// Synchronous readback (blocks on the GPU). Kept as the fallback when PBO/fence support is missing.
 bool media_player_get_analysis_frame(unsigned char* rgba, int width, int height);
-
-// Asynchronous readback. All of these must be called on the thread that owns the GL context.
-// True when PBO + fence readback is available and has not failed at runtime.
 bool media_player_analysis_readback_is_async(void);
-// Queues a GPU->PBO transfer of the current video frame. Never waits; returns false when no
-// slot is free or the readback is unavailable.
 bool media_player_queue_analysis_readback(int width, int height, const MediaAnalysisFrameTag& tag);
-// Non-blocking. If a queued transfer has finished, copies the newest finished frame (width*height*4
-// RGBA bytes) into rgba and returns true; older finished frames are dropped.
 bool media_player_take_analysis_frame(unsigned char* rgba, size_t capacity, MediaAnalysisFrameTag* tag_out);
-// Drops all in-flight readbacks (pause, seek, video replacement, disconnected device).
 void media_player_discard_analysis_readbacks(void);
 void media_player_report_swap(void);
 
 bool media_player_open(const std::filesystem::path& path);
 void media_player_set_paused(bool paused);
-// Stops and unloads the current media item; playback workers observe loaded=false and halt.
 bool media_player_stop(void);
-// Changes whenever an explicit pause/play command or video-open request is issued.
-// Used by VR menu auto-pause so it never overrides a user action.
+
 uint64_t media_player_get_control_revision(void);
+
 void media_player_seek(double seconds);
 void media_player_set_volume(double volume);
 void media_player_set_muted(bool muted);
 
-// Lists available audio outputs and gets/sets the selected mpv audio-device.
-// The special device name "auto" selects the system default output.
 std::vector<MediaAudioOutput> media_player_get_audio_outputs(void);
 std::string media_player_get_audio_output(void);
 bool media_player_set_audio_output(const std::string& device_name);

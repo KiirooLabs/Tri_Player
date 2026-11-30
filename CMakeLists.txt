@@ -27,17 +27,6 @@ target_sources(tp_ble PRIVATE src/ble/ble_backend_winrt.cpp src/ble/ble_aux_winr
 target_compile_definitions(tp_ble PUBLIC KEON_BLE_WINRT)
 target_link_libraries(tp_ble PUBLIC WindowsApp)
 
-# ---- existing application (kept intact while the desktop UI is developed) ----
-add_executable(Tri_Player WIN32
-    src/app/gui_win32.c
-    src/devices/keon2/keon2_engine.c
-    src/devices/powerblow/powerblow_engine.c
-    src/devices/powershot/powershot_engine.c
-)
-target_compile_definitions(Tri_Player PRIVATE TARGET_DEVICE_NAME="${KEON_DEVICE_NAME}")
-target_link_libraries(Tri_Player PRIVATE tp_ble tp_core User32 Gdi32 Comctl32 winmm)
-set_target_properties(Tri_Player PROPERTIES VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-
 # ---- Dear ImGui + GLFW desktop application ----
 include(FetchContent)
 find_package(OpenGL REQUIRED)
@@ -128,7 +117,7 @@ add_library(tp_imgui STATIC
 target_include_directories(tp_imgui PUBLIC ${IMGUI_DIR})
 target_link_libraries(tp_imgui PUBLIC glfw OpenGL::GL)
 
-add_executable(Tri_Player_Desktop
+add_executable(Tri_Player
     src/app/main.cpp
     src/app/app.cpp
     src/app/script_playback.cpp
@@ -152,11 +141,11 @@ add_executable(Tri_Player_Desktop
     src/devices/powershot/powershot_engine.c
 )
 if(WIN32)
-    target_sources(Tri_Player_Desktop PRIVATE src/ui/desktop_icon.rc)
+    target_sources(Tri_Player PRIVATE src/ui/desktop_icon.rc)
 endif()
-target_include_directories(Tri_Player_Desktop PRIVATE src)
-target_compile_definitions(Tri_Player_Desktop PRIVATE TARGET_DEVICE_NAME="${KEON_DEVICE_NAME}")
-target_link_libraries(Tri_Player_Desktop PRIVATE
+target_include_directories(Tri_Player PRIVATE src)
+target_compile_definitions(Tri_Player PRIVATE TARGET_DEVICE_NAME="${KEON_DEVICE_NAME}")
+target_link_libraries(Tri_Player PRIVATE
     tp_imgui glfw OpenGL::GL tp_ble tp_core Threads::Threads winmm
     ixwebsocket::ixwebsocket nlohmann_json::nlohmann_json
     winhttp ws2_32 advapi32 comdlg32 user32 windowscodecs ole32 WindowsApp d3d11 dxgi
@@ -165,7 +154,7 @@ if(WIN32)
     if(NOT TARGET OpenXR::openxr_loader)
         message(FATAL_ERROR "OpenXR SDK did not provide the OpenXR::openxr_loader target.")
     endif()
-    target_link_libraries(Tri_Player_Desktop PRIVATE OpenXR::openxr_loader)
+    target_link_libraries(Tri_Player PRIVATE OpenXR::openxr_loader)
 endif()
 
 if(TRI_PLAYER_ENABLE_LIBMPV)
@@ -204,24 +193,27 @@ if(TRI_PLAYER_ENABLE_LIBMPV)
         cmake_policy(POP)
     endif()
 
-    target_include_directories(Tri_Player_Desktop PRIVATE "${mpv_headers_SOURCE_DIR}/include")
-    target_link_libraries(Tri_Player_Desktop PRIVATE "${MPV_LIBRARY}")
-    target_compile_definitions(Tri_Player_Desktop PRIVATE TRI_PLAYER_HAS_LIBMPV)
+    target_include_directories(Tri_Player PRIVATE "${mpv_headers_SOURCE_DIR}/include")
+    target_link_libraries(Tri_Player PRIVATE "${MPV_LIBRARY}")
+    target_compile_definitions(Tri_Player PRIVATE TRI_PLAYER_HAS_LIBMPV)
 
-    add_custom_command(TARGET Tri_Player_Desktop POST_BUILD
+    add_custom_command(TARGET Tri_Player POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${MPV_RUNTIME_DLL}"
-            "$<TARGET_FILE_DIR:Tri_Player_Desktop>/mpv-2.dll"
+            "$<TARGET_FILE_DIR:Tri_Player>/mpv-2.dll"
         VERBATIM
     )
 else()
     message(STATUS "libmpv video backend is disabled. Set TRI_PLAYER_ENABLE_LIBMPV=ON after installing its Windows package.")
 endif()
 
-set_target_properties(Tri_Player_Desktop PROPERTIES VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+set_target_properties(Tri_Player PROPERTIES
+    OUTPUT_NAME "Tri_Player"
+    VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+)
 
 # The SteamVR virtual keyboard is isolated in a small OpenVR companion process.
-# Tri_Player_Desktop remains OpenXR-only; this avoids initializing OpenVR and
+# Tri_Player remains OpenXR-only; this avoids initializing OpenVR and
 # OpenXR in the same process (which SteamVR does not support).
 if(WIN32)
     FetchContent_Declare(
@@ -283,16 +275,12 @@ if(WIN32)
         VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     )
 
-    # Put the helper beside Tri_Player_Desktop.exe for runtime discovery.
-    add_dependencies(Tri_Player_Desktop Tri_Player_SteamVR_Keyboard)
-    add_custom_command(TARGET Tri_Player_Desktop POST_BUILD
+    # Put the helper beside Tri_Player.exe for runtime discovery.
+    add_dependencies(Tri_Player Tri_Player_SteamVR_Keyboard)
+    add_custom_command(TARGET Tri_Player POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "$<TARGET_FILE:Tri_Player_SteamVR_Keyboard>"
-            "$<TARGET_FILE_DIR:Tri_Player_Desktop>/Tri_Player_SteamVR_Keyboard.exe"
+            "$<TARGET_FILE_DIR:Tri_Player>/Tri_Player_SteamVR_Keyboard.exe"
         VERBATIM
     )
 endif()
-
-# ---- developer tools ----
-add_executable(ble_probe WIN32 tools/ble_probe/ble_probe_win32.c)
-target_link_libraries(ble_probe PRIVATE tp_ble tp_core User32 Gdi32 Comctl32)

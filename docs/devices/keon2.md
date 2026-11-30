@@ -58,12 +58,15 @@ The driver writes four bytes to characteristic `1801`:
 
 The measured long-stroke 10–90% speed model is:
 
-
-
-| Speed byte | 2–12 | 16 | 24 | 32 | 48 | 64 | 99 |
-
-
-| Approx. mm/s | 66 | 84 | 122 | 158 | 224 | 284 | 475 |
+| Speed byte | Approx. speed (mm/s) |
+| --- | ---: |
+| 2–12 | 66 |
+| 16 | 84 |
+| 24 | 122 |
+| 32 | 158 |
+| 48 | 224 |
+| 64 | 284 |
+| 99 | 475 |
 
 
 
@@ -98,11 +101,8 @@ Characteristic `1601` returns an 18-byte status block. The engine uses it for ca
 
 
 | Byte(s) | Current interpretation |
-
-
-
-| `b9` | Position in mm (approximately 0–95/96) |
 | --- | --- |
+| `b9` | Position in mm (approximately 0–95/96) |
 | `b10:b11` | Big-endian fine position; observed relation is approximately `(value - 53) / 3` mm |
 | `b5`, `b6` | Temperature-like values; interpretation is unconfirmed |
 | `b1` | Slowly decaying value after motion; meaning is unconfirmed |
@@ -132,7 +132,7 @@ The driver reads battery characteristic `2A19` about every 10 seconds while conn
 
 -  `keon2_script_set(actions, count)` copies the funscript actions; `keon2_clock(media_ms, playing)` advances playback against the media clock. A discrepancy greater than about 250 ms from the extrapolated clock triggers a resync after seek/scrub.
 
-- The desktop Devices panel exposes a manual position slider and battery status. The legacy `Tri_Player` Win32 harness also exposes calibration and lead-trim controls; those controls are not part of the current desktop device card.
+- The desktop Devices panel exposes a manual position slider and battery status. The driver also retains calibration and lead-trim APIs, but the current desktop UI does not expose those controls.
 
 
 
@@ -158,7 +158,7 @@ A local Buttplug (MessageVersion 3) client can drive the Keon through the app's 
 
 
 
-Run calibration from the legacy harness or another caller of the driver API, and repeat it after device firmware changes. The current desktop device card does not expose a calibration button.
+Run calibration through a caller of the driver API, and repeat it after device firmware changes. The current desktop UI does not expose a calibration button.
 
 
 

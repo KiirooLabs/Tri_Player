@@ -40,7 +40,7 @@ From the project root, configure with:
 
 ```powershell
 cmake -S . -B build -DTRI_PLAYER_ENABLE_LIBMPV=ON
-cmake --build build --config Release --target Tri_Player_Desktop
+cmake --build build --config Release --target Tri_Player
 ```
 
 The default is OFF so the existing UI can still be built before the external

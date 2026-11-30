@@ -1,18 +1,76 @@
+/*
+ * media/video_format.h - Shared video projection, stereo layout, and analysis geometry model.
+ *
+ * DESIGN / WHY FORMAT RULES ARE CENTRALIZED
+ * -----------------------------------------
+ * Video layout affects both how the headset renders a frame and which pixels the
+ * PowerShot analyzer should inspect. Keeping projection/stereo/aspect metadata and
+ * crop calculations in one small, GL-independent module prevents the renderer and
+ * analyzer from implementing different interpretations of the same file. Detection
+ * helpers are pure functions so they can be reasoned about without an OpenGL context.
+ *
+ * FORMAT TYPES
+ * ------------
+ * VrProjection selects Perspective/flat, Fisheye, Equirectangular, or Cubemap mapping.
+ * VrStereo describes Mono, SideBySide, or TopBottom eye packing. VrAspect chooses the
+ * source/per-eye aspect policy. VideoFormat combines these with an optional FOV value;
+ * zero means use the projection's automatic/default FOV behavior.
+ *
+ * VideoRegion is a normalized top-left-origin crop inside the source frame.
+ * PixelRect is an integer top-left-origin rectangle with exclusive x1/y1 bounds.
+ * VideoFormatSource and VideoFormatDetection report whether the result came from a
+ * filename hint, a resolution heuristic, or the fallback default, plus a UI reason.
+ *
+ * PURE FORMAT / ANALYSIS HELPERS
+ * -----------------------------
+ * operator== / operator!= compare complete VideoFormat values.
+ * video_format_projection_name(), stereo_name(), and aspect_name() provide UI labels.
+ * video_format_describe() builds a human-readable description of the selected format.
+ *
+ * video_format_detect(file_name_utf8, width, height, default_mono)
+ *   Detects explicit filename tokens first (projection, stereo packing, and known FOV
+ *   hints). Only when no explicit format hint is present does it use weak dimensions-
+ *   only heuristics for very wide side-by-side or tall top/bottom layouts. If neither
+ *   source gives a clue, it returns the configured default plus a reason. The returned
+ *   source field lets the UI distinguish a filename-derived choice from a guess.
+ *
+ * video_format_analysis_region(format)
+ *   Returns the normalized region to inspect for analysis: the left eye in a stereo
+ *   layout, or the whole frame for Mono.
+ *
+ * video_format_analysis_rect(format, video_w, video_h, target_w, target_h)
+ *   Converts that region into pixels inside the actual centered aspect-fit render target.
+ *   This matters because the analyzer reads a texture/target, not an abstract source crop;
+ *   using the target rectangle keeps the selected eye aligned with the rendered picture.
+ *
+ * CURRENT FORMAT / UI STATE
+ * -------------------------
+ * video_format_get() / video_format_set() read/write the current VideoFormat.
+ * video_format_vr_mode() / set_vr_mode() expose whether VR-specific format behavior is on.
+ * video_format_auto_detect() / set_auto_detect() toggle automatic per-file detection.
+ * video_format_default_mono() / set_default_mono() control the session-only fallback for
+ * files without explicit layout hints. It starts disabled each launch; explicit filename
+ * hints still take precedence. video_format_status() returns the last detection reason.
+ *
+ * video_format_on_file_opened(path) begins format handling for a new file;
+ * video_format_update(video_loaded, width, height) applies the real video dimensions once
+ * known and updates detection/status; video_format_redetect() reruns detection on demand.
+ *
+ * THREADING RULE
+ * --------------
+ * Current-format globals and UI controls are UI-thread-only. Background analysis should
+ * use a copied VideoFormat and the pure geometry helpers; do not read or mutate the global
+ * format from a worker.
+ */
 #ifndef TRI_PLAYER_VIDEO_FORMAT_H
 #define TRI_PLAYER_VIDEO_FORMAT_H
 
 #include <filesystem>
 #include <string>
 
-// How the frames of the current video are laid out. Used by the Video Settings panel, by the
-// automatic detection that runs for each file in VR mode, and by the PowerShot analysis, which
-// only looks at one eye of a stereo video.
-//
-// Everything here is touched only from the UI thread.
-
 enum class VrProjection
 {
-    Perspective = 0,      // flat picture (2D or flat 3D)
+    Perspective = 0,
     Fisheye,
     Equirectangular,
     Cubemap,
@@ -21,15 +79,15 @@ enum class VrProjection
 enum class VrStereo
 {
     Mono = 0,
-    SideBySide,           // left eye in the left half, right eye in the right half
-    TopBottom,            // left eye in the top half, right eye in the bottom half
+    SideBySide,
+    TopBottom,
 };
 
 enum class VrAspect
 {
-    Auto = 0,             // from the video (per eye) dimensions
-    StandardHD,           // 16:9
-    Wide,                 // 21:9
+    Auto = 0,
+    StandardHD,
+    Wide,
 };
 
 struct VideoFormat
@@ -37,13 +95,12 @@ struct VideoFormat
     VrProjection projection = VrProjection::Equirectangular;
     VrStereo stereo = VrStereo::Mono;
     VrAspect aspect = VrAspect::Auto;
-    int fov_degrees = 0;  // 0 = automatic (180 for fisheye/equirectangular unless stated otherwise)
+    int fov_degrees = 0;
 };
 
 bool operator==(const VideoFormat& a, const VideoFormat& b);
 bool operator!=(const VideoFormat& a, const VideoFormat& b);
 
-// Normalized rectangle inside the video frame, origin at the top-left of the picture.
 struct VideoRegion
 {
     float u0 = 0.0f;
@@ -52,7 +109,6 @@ struct VideoRegion
     float v1 = 1.0f;
 };
 
-// Integer pixel rectangle, origin top-left, x1/y1 exclusive.
 struct PixelRect
 {
     int x0 = 0;
@@ -63,30 +119,21 @@ struct PixelRect
 
 enum class VideoFormatSource
 {
-    Default = 0,          // no hints recognised: equirectangular plus the selected stereo default
+    Default = 0,
     FileName,
-    Resolution,           // guessed from the frame size only
+    Resolution,
 };
 
 struct VideoFormatDetection
 {
     VideoFormat format;
     VideoFormatSource source = VideoFormatSource::Default;
-    std::string reason;   // short human readable explanation shown in the panel
+    std::string reason;
 };
 
-// Pure functions (no global state), unit-testable.
-// width/height may be 0 when the video has not reported its size yet; then only the file name is used.
 VideoFormatDetection video_format_detect(const std::string& file_name_utf8, int width, int height,
                                           bool default_mono = false);
-// The part of the frame PowerShot analysis should look at: the left eye (left half for
-// side-by-side, top half for top-bottom), or the whole frame for mono.
 VideoRegion video_format_analysis_region(const VideoFormat& format);
-
-// Where PowerShot analysis reads inside a render target of target_w x target_h that shows the video
-// aspect-fit and centred (as mpv draws it): the whole target for mono video (exactly the old
-// behaviour) or when sizes are unknown, otherwise the left eye cut out of the video's rectangle.
-// The video's top row is at row 0 of the target (see media_player.cpp).
 PixelRect video_format_analysis_rect(const VideoFormat& format, int video_w, int video_h,
                                      int target_w, int target_h);
 
@@ -94,25 +141,19 @@ const char* video_format_projection_name(VrProjection projection);
 const char* video_format_stereo_name(VrStereo stereo);
 const char* video_format_aspect_name(VrAspect aspect);
 std::string video_format_describe(const VideoFormat& format);
-
-// ---- Current format (global, UI thread only) ----
 VideoFormat video_format_get(void);
-void video_format_set(const VideoFormat& format);   // manual change from the panel
+
+void video_format_set(const VideoFormat& format);
 bool video_format_vr_mode(void);
 void video_format_set_vr_mode(bool enabled);
 bool video_format_auto_detect(void);
 void video_format_set_auto_detect(bool enabled);
-// Session-only fallback for files without an explicit stereo-layout hint. When enabled, they
-// default to Mono + Perspective; when disabled, they default to Side-by-Side + Equirectangular.
-// Starts disabled on every launch. Explicit filename projection/layout hints still take precedence.
 bool video_format_default_mono(void);
 void video_format_set_default_mono(bool enabled);
-const std::string& video_format_status(void);       // last detection explanation
+const std::string& video_format_status(void);
 
-// Call when a new video is opened, and every UI frame with the current player size.
 void video_format_on_file_opened(const std::filesystem::path& path);
 void video_format_update(bool video_loaded, int width, int height);
-// Re-run detection for the current file (the "Detect again" button).
 void video_format_redetect(void);
 
 #endif

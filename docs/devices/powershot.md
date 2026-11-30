@@ -1,6 +1,6 @@
 # Kiiroo PowerShot
 
-**Implementation status:** The BLE driver is integrated. The current desktop application uses video-frame analysis to select the motor output while a video is playing. A live-input ("browser") mode lets a local Buttplug client drive both motors from a Keon-position reference. The driver also retains manual and funscript-position APIs; the latter is used by the legacy Win32 harness, not by the current desktop playback path.
+**Implementation status:** The BLE driver is integrated. The current desktop application uses video-frame analysis to select the motor output while a video is playing. A live-input ("browser") mode lets a local Buttplug client drive both motors from a Keon-position reference. The driver also retains manual and funscript-position APIs for direct callers; these are not part of the current desktop playback path.
 
 ## BLE identification
 
@@ -53,7 +53,7 @@ When a local Buttplug client is driving the Keon (see the live-input section of 
 
 ## Retained funscript-position mode
 
-`powershot_set_funscript_position(position, enabled)` remains available in the driver and is used by the legacy Win32 harness. In this mode, lower Keon positions request stronger output and position 100 is off:
+`powershot_set_funscript_position(position, enabled)` remains available through the driver API for callers that explicitly select this mode. Lower Keon positions request stronger output and position 100 is off:
 
 - Positions 50–99: both motors run together.
 - Positions 0–49: M1 and M2 alternate in one-second intervals, beginning with M1 when entering the alternating range.
@@ -74,4 +74,4 @@ This is not the current desktop playback mode. The current desktop app calls `po
 
 The desktop Devices panel shows scan/connect/disconnect and battery, plus a **Show analysis debug** toggle. When enabled, a transparent diagnostic image appears at the top-right of the desktop video surface: the left-arrow image represents M1, the right-arrow image represents M2, both images are drawn in the same position when both motors are selected, and the no-arrow image represents neither motor. The overlay is hidden while VR mode or an OpenXR session is active. The selection image reflects the analysis decision, not the current output intensity, so it remains useful when the Keon position or shared maximum-intensity limit reduces output to zero.
 
-The playback bar contains the one shared PowerShot maximum-intensity limit. The legacy Win32 harness retains its manual M1/M2 sliders for direct driver testing; it is a separate executable and does not provide the desktop video overlay. The auxiliary scanner is shared with PowerBlow, so only one of those devices can scan at a time.
+The playback bar contains the one shared PowerShot maximum-intensity limit. Manual M1/M2 control remains available through the driver API for direct callers, but there is no separate Win32 test-harness executable. The auxiliary scanner is shared with PowerBlow, so only one of those devices can scan at a time.

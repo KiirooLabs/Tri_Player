@@ -2,12 +2,13 @@
 
 Tri_Player is a Windows desktop media player with optional OpenXR headset output and BLE device control. The current desktop application combines video browsing/playback, projection and stereo-format controls, a floating VR control panel, an embedded Chrome-based web Browser panel (desktop and VR), funscript playback for the Keon 2 and PowerBlow, live position input from a local Buttplug client, and video-derived motor selection for PowerShot.
 
-The project currently builds three application executables (plus a developer tool):
+The project builds two executables:
 
-- `Tri_Player_Desktop`: the GLFW, Dear ImGui, OpenGL, media, desktop UI, browser, networking, and OpenXR-capable application.
-- `Tri_Player_SteamVR_Keyboard`: a small OpenVR companion process that shows the SteamVR virtual keyboard for the VR Browser. It is built beside `Tri_Player_Desktop.exe` and launched by it, so OpenVR and OpenXR are never initialized in the same process.
-- `Tri_Player`: the older Win32 device/test harness. It is retained separately and still exercises a few driver APIs that are not part of the current desktop device card.
-- `ble_probe` (developer tool): the BLE explorer used to reverse-engineer new devices.
+- `Tri_Player.exe` (CMake target `Tri_Player`): the GLFW, Dear ImGui, OpenGL, media, desktop UI, browser, networking, and OpenXR-capable application.
+- `Tri_Player_SteamVR_Keyboard.exe`: a small OpenVR companion process that shows the SteamVR virtual keyboard for the VR Browser. It is built beside `Tri_Player.exe` and launched by it, so OpenVR and OpenXR are never initialized in the same process.
+
+Key module boundaries:
+
 - Device drivers do not include UI code or call one another.
 - `net/live_input` is the one module that calls several drivers (Keon, PowerBlow, PowerShot) directly; it also calls into `script_playback` to arbitrate control (see [Live Buttplug input](#live-buttplug-input)).
 - `browser/` depends on `core/` and Dear ImGui only (the UI hands it icon textures); it does not talk to device drivers.
@@ -61,7 +62,7 @@ Each driver owns its ongoing BLE I/O on a worker thread:
 
 The desktop Devices window has a separate serialized device-operation worker for connect/disconnect requests. It copies the selected scan result before queuing the operation and publishes completion back to the UI. This prevents long GATT connection operations from blocking the render loop. PowerBlow and PowerShot share one auxiliary scanner, so their scans are mutually exclusive; Keon scanning uses the separate primary path. The desktop remembers selected devices (stored in `devices.ini` under `%APPDATA%\Tri_Player\`, falling back to the working directory) and attempts an ordered auto-connect pass (PowerBlow, PowerShot, Keon) against those remembered identities. If a remembered device is not found before the scan stage times out, the pass moves on.
 
-The desktop device cards expose scan/connect/disconnect and live state. The Keon card includes a manual position slider and battery; PowerBlow displays current position, requested intensity, battery, release/cooldown state; PowerShot shows battery and a toggle for its desktop video-analysis debug overlay. That overlay can appear over normal desktop playback or the optional desktop VR projection preview, but is never part of the OpenXR headset image. The playback bar provides the PowerBlow and PowerShot maximum-intensity controls. The legacy Win32 harness retains extra Keon calibration/lead controls, direct M1/M2 PowerShot test sliders, and the funscript-position PowerShot test mode.
+The desktop device cards expose scan/connect/disconnect and live state. The Keon card includes a manual position slider and battery; PowerBlow displays current position, requested intensity, battery, release/cooldown state; PowerShot shows battery and a toggle for its desktop video-analysis debug overlay. That overlay can appear over normal desktop playback or the optional desktop VR projection preview, but is never part of the OpenXR headset image. The playback bar provides the PowerBlow and PowerShot maximum-intensity controls. Keon calibration/lead-trim and PowerShot manual/funscript-position modes remain available through driver APIs, but are not exposed as controls in the current desktop UI.
 
 ## PowerShot video analysis
 
@@ -159,7 +160,7 @@ The project is Windows-oriented; the application targets and device engines use 
 
 ```powershell
 cmake -S . -B build
-cmake --build build --config Release --target Tri_Player_Desktop
+cmake --build build --config Release --target Tri_Player
 ```
 
 `build/` is generated CMake output, not source. It can be deleted and
@@ -174,7 +175,7 @@ The default CMake options are:
 | `TRI_PLAYER_ENABLE_LIBMPV` | `OFF` | Enable the libmpv media backend |
 | `MPV_ROOT` | `third_party/mpv` | Windows libmpv package location |
 
-CMake fetches GLFW 3.4, IXWebSocket v12.1.0 (built without TLS or zlib; both of its endpoints are loopback-only), and nlohmann/json 3.12.0. On Windows it also fetches OpenXR-SDK 1.1.65 and the OpenVR SDK v2.15.6 (only its small public client library is built, for the keyboard helper). When libmpv is enabled, it fetches the matching mpv public headers. `Tri_Player` is the retained legacy Win32 harness; `Tri_Player_Desktop` is the primary current application; `Tri_Player_SteamVR_Keyboard` is copied next to it after each build. `ble_probe` is a separate developer diagnostic tool. See [third-party dependencies](../third_party/README.md) and [third-party notices](../THIRD_PARTY_NOTICES.md).
+CMake fetches GLFW 3.4, IXWebSocket v12.1.0 (built without TLS or zlib; both of its endpoints are loopback-only), and nlohmann/json 3.12.0. On Windows it also fetches OpenXR-SDK 1.1.65 and the OpenVR SDK v2.15.6 (only its small public client library is built, for the keyboard helper). When libmpv is enabled, it fetches the matching mpv public headers. The `Tri_Player` target produces the main application executable; `Tri_Player_SteamVR_Keyboard.exe` is copied beside it after each build. See [third-party dependencies](../third_party/README.md) and [third-party notices](../THIRD_PARTY_NOTICES.md).
 
 ## Diagnostics and reverse engineering
 
@@ -184,7 +185,7 @@ CMake fetches GLFW 3.4, IXWebSocket v12.1.0 (built without TLS or zlib; both of 
 - PowerBlow/PowerShot status structures expose connection, output, battery, and recent notification information.
 - When diagnostic logging is enabled, PowerShot analysis logs the sample's video time, match count, overall/left/right coverage, smoothed-centroid sample count, selected side (off/left/right/both), and motor output. Async readback statistics are logged periodically. The desktop PowerShot card can toggle a desktop-only diagnostic overlay at the video's upper-right corner; it shows the analysis-selected M1/M2 state using transparent PNG resources and is suppressed in VR mode.
 - When diagnostic logging is enabled, OpenXR logs runtime initialization, controller profile bindings/raw values, and per-eye frame timing. The VR UI logs panel redraw timing and slow panel renders.
-- `tools/ble_probe` is the generic BLE explorer. For new devices, capture the vendor app's ATT writes, record GATT UUIDs/properties, replay controlled values with the probe, measure actual output/latency, and add the findings to `docs/devices/<device>.md` before implementing a driver.
+- For future BLE device work, use an external BLE debugging/capture tool to record the vendor app's ATT writes, document GATT UUIDs and properties, and measure actual output/latency before implementing a driver.
 
 ## Related documentation
 

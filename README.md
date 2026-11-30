@@ -62,7 +62,7 @@ Details: [`third_party/mpv/README.md`](third_party/mpv/README.md).
 
 ```powershell
 cmake -S . -B build -DTRI_PLAYER_ENABLE_LIBMPV=ON
-cmake --build build --config Release --target Tri_Player_Desktop
+cmake --build build --config Release --target Tri_Player
 ```
 
 The first configure downloads GLFW, IXWebSocket, nlohmann/json, the OpenXR SDK,
@@ -73,12 +73,12 @@ call it by full path, for example
 
 ### 5. Run
 
-The build output is `build\Release\Tri_Player_Desktop.exe`. The build also puts
+The build output is `build\Release\Tri_Player.exe`. The build also puts
 `mpv-2.dll` and `Tri_Player_SteamVR_Keyboard.exe` in that folder. Run it from
 there or from the repository root:
 
 ```powershell
-.\build\Release\Tri_Player_Desktop.exe
+.\build\Release\Tri_Player.exe
 ```
 
 The app finds its icons in `src/ui/res` relative to the working directory or the
@@ -93,9 +93,6 @@ turn it on in *Video Settings* to write `tri_player.log`.
 | `MPV_ROOT` | `third_party/mpv` | Where `mpv.lib` / `mpv-2.dll` live |
 | `KEON_DEVICE_NAME` | `KEON2` | Bluetooth name your Keon 2 advertises. Stock units use `KEON2`; if yours was renamed, configure with e.g. `-DKEON_DEVICE_NAME=ZONE` |
 
-Other targets: `Tri_Player` (legacy Win32 device test harness) and `ble_probe`
-(BLE explorer). Build them with `--target Tri_Player` / `--target ble_probe`.
-
 ## Releases
 
 When Windows builds are published, link them from the repository’s
@@ -103,7 +100,7 @@ When Windows builds are published, link them from the repository’s
 placeholder with the repository URL). A release zip should contain:
 
 ```text
-Tri_Player_Desktop.exe
+Tri_Player.exe
 Tri_Player_SteamVR_Keyboard.exe
 mpv-2.dll
 src/ui/res/            (the PNG/ICO files; keeps the app's icon lookup working)

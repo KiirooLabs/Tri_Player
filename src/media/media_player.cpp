@@ -1,3 +1,15 @@
+/*
+ * Tri_Player - Media playback and decoded video frames.
+ *
+ * Wraps the optional libmpv backend for opening and controlling media, audio
+ * output selection, video decoding/rendering, and delivery of source frames
+ * to the desktop/VR renderers and device-analysis pipeline.
+ *
+ * Notes:
+ * - OpenGL rendering and GPU readback requests must run on the graphics
+ *   context thread; completed asynchronous readbacks can be consumed later.
+ * - The libmpv implementation is enabled through the CMake build option.
+ */
 #include "media/media_player.h"
 #include "media/video_format.h"
 #include "media/vr_preview.h"
@@ -64,7 +76,6 @@
 #define GL_MAX_TEXTURE_SIZE 0x0D33
 #endif
 
-// Pixel buffer object / sync object constants (the Windows gl.h is GL 1.1 only).
 #ifndef GL_PIXEL_PACK_BUFFER
 #define GL_PIXEL_PACK_BUFFER 0x88EB
 #endif
@@ -100,793 +111,783 @@ namespace
 {
 
 
-struct OpenGlFunctions
-{
-
-    using GenFramebuffers = void(APIENTRY*)(GLsizei, GLuint*);
-    using BindFramebuffer = void(APIENTRY*)(GLenum, GLuint);
-    using FramebufferTexture2D = void(APIENTRY*)(GLenum, GLenum, GLenum, GLuint, GLint);
-    using CheckFramebufferStatus = GLenum(APIENTRY*)(GLenum);
-    using DeleteFramebuffers = void(APIENTRY*)(GLsizei, const GLuint*);
-    using BlitFramebuffer = void(APIENTRY*)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
-
-    // PBO + fence entry points used by the asynchronous analysis readback.
-    // GLsync / GLsizeiptr are not in the Windows gl.h, so plain pointer-sized types are used.
-    using GlSyncHandle = void*;
-    using GenBuffers = void(APIENTRY*)(GLsizei, GLuint*);
-    using DeleteBuffers = void(APIENTRY*)(GLsizei, const GLuint*);
-    using BindBuffer = void(APIENTRY*)(GLenum, GLuint);
-    using BufferData = void(APIENTRY*)(GLenum, ptrdiff_t, const void*, GLenum);
-    using MapBufferRange = void*(APIENTRY*)(GLenum, ptrdiff_t, ptrdiff_t, GLbitfield);
-    using MapBuffer = void*(APIENTRY*)(GLenum, GLenum);
-    using UnmapBuffer = GLboolean(APIENTRY*)(GLenum);
-    using FenceSync = GlSyncHandle(APIENTRY*)(GLenum, GLbitfield);
-    using ClientWaitSync = GLenum(APIENTRY*)(GlSyncHandle, GLbitfield, unsigned long long);
-    using DeleteSync = void(APIENTRY*)(GlSyncHandle);
-
-    GenFramebuffers gen_framebuffers = nullptr;
-    BindFramebuffer bind_framebuffer = nullptr;
-    FramebufferTexture2D framebuffer_texture_2d = nullptr;
-    CheckFramebufferStatus check_framebuffer_status = nullptr;
-    DeleteFramebuffers delete_framebuffers = nullptr;
-    BlitFramebuffer blit_framebuffer = nullptr;
-
-    GenBuffers gen_buffers = nullptr;
-    DeleteBuffers delete_buffers = nullptr;
-    BindBuffer bind_buffer = nullptr;
-    BufferData buffer_data = nullptr;
-    MapBufferRange map_buffer_range = nullptr;
-    MapBuffer map_buffer = nullptr;
-    UnmapBuffer unmap_buffer = nullptr;
-    FenceSync fence_sync = nullptr;
-    ClientWaitSync client_wait_sync = nullptr;
-    DeleteSync delete_sync = nullptr;
-};
-
-mpv_handle* g_mpv = nullptr;
-mpv_render_context* g_render_context = nullptr;
-MediaPlayerState g_state;
-MediaPlayerState g_state_snapshot;
-uint64_t g_control_revision = 0;
-std::mutex g_state_snapshot_mutex;
-OpenGlFunctions g_gl;
-GLuint g_framebuffer = 0;
-GLuint g_video_texture = 0;
-GLuint g_analysis_framebuffer = 0;
-GLuint g_analysis_texture = 0;
-int g_texture_width = 0;
-int g_texture_height = 0;
-std::chrono::steady_clock::time_point g_last_telemetry_log = {};
-std::chrono::steady_clock::time_point g_render_stats_start = {};
-unsigned long long g_render_count = 0;
-double g_render_total_ms = 0.0;
-double g_render_max_ms = 0.0;
-unsigned long long g_render_slow_count = 0;
-std::chrono::steady_clock::time_point g_analysis_stats_start = {};
-unsigned long long g_analysis_count = 0;
-double g_analysis_total_ms = 0.0;
-double g_analysis_max_ms = 0.0;
-int g_analysis_target_width = 0;
-int g_analysis_target_height = 0;
-
-// Telemetry strings are kept up to date by mpv property-change events so that logging them
-// never needs a synchronous round trip to mpv's core thread.
-char g_telemetry_hwdec[80] = "n/a";
-char g_telemetry_decoder_drops[80] = "n/a";
-char g_telemetry_vo_drops[80] = "n/a";
-char g_telemetry_estimated_fps[80] = "n/a";
-// Extra diagnostics for "laggy on some files only": decoded/uploaded pixel formats, the file's
-// current video bitrate, how many frames mpv delivered late, and how much demuxer read-ahead
-// is buffered (near 0 = starved by disk/IO, full = decode/copy bound).
-char g_telemetry_pixfmt[40] = "n/a";
-char g_telemetry_hw_pixfmt[40] = "n/a";
-char g_telemetry_vo_delayed[40] = "n/a";
-char g_telemetry_mistimed[40] = "n/a";
-double g_telemetry_bitrate_mbps = -1.0;
-double g_telemetry_cache_secs = -1.0;
-
-// TRI_PLAYER_MPV_BLOCK=1 restores mpv's default of blocking mpv_render_context_render until
-// the frame's target display time. Off by default: the UI loop is already paced by vsync.
-bool g_block_for_target_time = false;
-
-// Render-on-new-frame: libmpv tells us (from one of its own threads) when a new frame is ready.
-// The callback only sets a flag; all GL and mpv work stays on the UI thread.
-// TRI_PLAYER_RENDER_ON_UPDATE=0 goes back to rendering on every UI frame.
-bool g_render_on_update = true;
-
-// hwdec outcome reporting: mpv silently falls back to software decoding when a requested
-// hwdec cannot be used with the OpenGL render API, which looks like a frozen, laggy picture.
-std::string g_requested_hwdec = "auto";
-
-// mpv's own warnings/errors (e.g. why a hwdec could not be initialised) are forwarded to the
-// Tri_Player log, capped per file so a noisy stream cannot flood it. TRI_PLAYER_MPV_LOG sets the
-// minimum level (default "warn"; "info" or "v" for more).
-int g_mpv_log_lines = 0;
-constexpr int kMpvLogLineCap = 150;
-bool g_hwdec_warned = false;
-
-// Asynchronous property resync after FILE_LOADED (see request_property_resync).
-int g_resync_outstanding = 0;
-std::chrono::steady_clock::time_point g_resync_start = {};
-std::atomic<bool> g_render_update_pending{true};
-bool g_force_next_render = true;           // resize, file open/load, seek
-bool g_rendered_since_swap = false;        // gates mpv_render_context_report_swap (only if !g_report_every_swap)
-// mpv uses the swap reports to estimate the display refresh interval. Reporting only the swaps of
-// frames we rendered made those reports irregular and seemed to halve the render rate after a stall,
-// so by default every swap is reported. TRI_PLAYER_REPORT_EVERY_SWAP=0 restores the gated behaviour.
-bool g_report_every_swap = true;
-unsigned long long g_render_skip_count = 0;
-std::chrono::steady_clock::time_point g_last_render_time = {};
-constexpr std::chrono::milliseconds kRenderSafetyInterval(500);  // re-render even if an update was missed
-
-// Desktop VR preview state is controlled by the UI thread. The video itself is rendered into
-// a native-resolution source texture; vr_preview.cpp projects that texture into a window-sized
-// side-by-side eye view.
-bool g_vr_preview_enabled = false;
-// OpenXR needs the native-resolution source texture, but the desktop projection pass is
-// redundant while the headset is active. This flag suppresses only that extra pass.
-bool g_vr_preview_suppressed = false;
-float g_vr_preview_yaw = 0.0f;
-float g_vr_preview_pitch = 0.0f;
-float g_vr_preview_camera_fov = 90.0f;
-
-void on_mpv_render_update(void*)
-{
-
-    g_render_update_pending.store(true, std::memory_order_release);
-}
-
-// ---- Asynchronous analysis readback (PBO ring + fences) -------------------------------
-// All of this state is touched only by the thread that owns the GL context (the UI thread).
-constexpr int kAnalysisPboCount = 3;
-
-struct AnalysisPboSlot
-{
-    GLuint pbo = 0;
-    OpenGlFunctions::GlSyncHandle fence = nullptr;
-    bool in_flight = false;
-    unsigned long long sequence = 0;
-    MediaAnalysisFrameTag tag = {};
-    std::chrono::steady_clock::time_point queued_at = {};
-};
-
-AnalysisPboSlot g_analysis_slots[kAnalysisPboCount];
-int g_analysis_pbo_width = 0;
-int g_analysis_pbo_height = 0;
-unsigned long long g_analysis_sequence = 0;
-bool g_async_readback_supported = false;   // required GL entry points were found
-bool g_async_readback_failed = false;      // latched on a runtime failure -> synchronous fallback
-
-std::chrono::steady_clock::time_point g_async_stats_start = {};
-unsigned long long g_async_queued = 0;
-unsigned long long g_async_harvested = 0;
-unsigned long long g_async_busy_skips = 0;
-unsigned long long g_async_superseded = 0;
-unsigned long long g_async_discarded = 0;
-double g_async_queue_total_ms = 0.0;
-double g_async_queue_max_ms = 0.0;
-double g_async_map_total_ms = 0.0;
-double g_async_map_max_ms = 0.0;
-double g_async_latency_total_ms = 0.0;
-double g_async_latency_max_ms = 0.0;
-
-void publish_state_snapshot(void)
-{
-
-    std::lock_guard<std::mutex> lock(g_state_snapshot_mutex);
-    g_state_snapshot = g_state;
-}
-
-// Reads an environment variable into a std::string; returns the fallback when unset or too long.
-std::string env_string(const char* name, const char* fallback)
-{
-
-    char buffer[64] = {};
-    const DWORD length = GetEnvironmentVariableA(name, buffer, static_cast<DWORD>(sizeof(buffer)));
-    if (length == 0 || length >= sizeof(buffer))
+    struct OpenGlFunctions
     {
 
-        return fallback;
-    }
-    return std::string(buffer, length);
-}
+        using GenFramebuffers = void(APIENTRY*)(GLsizei, GLuint*);
+        using BindFramebuffer = void(APIENTRY*)(GLenum, GLuint);
+        using FramebufferTexture2D = void(APIENTRY*)(GLenum, GLenum, GLenum, GLuint, GLint);
+        using CheckFramebufferStatus = GLenum(APIENTRY*)(GLenum);
+        using DeleteFramebuffers = void(APIENTRY*)(GLsizei, const GLuint*);
+        using BlitFramebuffer = void(APIENTRY*)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
+        using GlSyncHandle = void*;
+        using GenBuffers = void(APIENTRY*)(GLsizei, GLuint*);
+        using DeleteBuffers = void(APIENTRY*)(GLsizei, const GLuint*);
+        using BindBuffer = void(APIENTRY*)(GLenum, GLuint);
+        using BufferData = void(APIENTRY*)(GLenum, ptrdiff_t, const void*, GLenum);
+        using MapBufferRange = void*(APIENTRY*)(GLenum, ptrdiff_t, ptrdiff_t, GLbitfield);
+        using MapBuffer = void*(APIENTRY*)(GLenum, GLenum);
+        using UnmapBuffer = GLboolean(APIENTRY*)(GLenum);
+        using FenceSync = GlSyncHandle(APIENTRY*)(GLenum, GLbitfield);
+        using ClientWaitSync = GLenum(APIENTRY*)(GlSyncHandle, GLbitfield, unsigned long long);
+        using DeleteSync = void(APIENTRY*)(GlSyncHandle);
 
-void set_error(const char* message)
-{
+        GenFramebuffers gen_framebuffers = nullptr;
+        BindFramebuffer bind_framebuffer = nullptr;
+        FramebufferTexture2D framebuffer_texture_2d = nullptr;
+        CheckFramebufferStatus check_framebuffer_status = nullptr;
+        DeleteFramebuffers delete_framebuffers = nullptr;
+        BlitFramebuffer blit_framebuffer = nullptr;
 
-    std::snprintf(g_state.error, sizeof(g_state.error), "%s", message ? message : "Unknown media error.");
-}
+        GenBuffers gen_buffers = nullptr;
+        DeleteBuffers delete_buffers = nullptr;
+        BindBuffer bind_buffer = nullptr;
+        BufferData buffer_data = nullptr;
+        MapBufferRange map_buffer_range = nullptr;
+        MapBuffer map_buffer = nullptr;
+        UnmapBuffer unmap_buffer = nullptr;
+        FenceSync fence_sync = nullptr;
+        ClientWaitSync client_wait_sync = nullptr;
+        DeleteSync delete_sync = nullptr;
+    };
 
-void set_mpv_error(const char* operation, int error)
-{
+    mpv_handle* g_mpv = nullptr;
+    mpv_render_context* g_render_context = nullptr;
+    MediaPlayerState g_state;
+    MediaPlayerState g_state_snapshot;
+    uint64_t g_control_revision = 0;
+    std::mutex g_state_snapshot_mutex;
+    OpenGlFunctions g_gl;
+    GLuint g_framebuffer = 0;
+    GLuint g_video_texture = 0;
+    GLuint g_analysis_framebuffer = 0;
+    GLuint g_analysis_texture = 0;
+    int g_texture_width = 0;
+    int g_texture_height = 0;
+    std::chrono::steady_clock::time_point g_last_telemetry_log = {};
+    std::chrono::steady_clock::time_point g_render_stats_start = {};
+    unsigned long long g_render_count = 0;
+    double g_render_total_ms = 0.0;
+    double g_render_max_ms = 0.0;
+    unsigned long long g_render_slow_count = 0;
+    std::chrono::steady_clock::time_point g_analysis_stats_start = {};
+    unsigned long long g_analysis_count = 0;
+    double g_analysis_total_ms = 0.0;
+    double g_analysis_max_ms = 0.0;
+    int g_analysis_target_width = 0;
+    int g_analysis_target_height = 0;
+    char g_telemetry_hwdec[80] = "n/a";
+    char g_telemetry_decoder_drops[80] = "n/a";
+    char g_telemetry_vo_drops[80] = "n/a";
+    char g_telemetry_estimated_fps[80] = "n/a";
+    char g_telemetry_pixfmt[40] = "n/a";
+    char g_telemetry_hw_pixfmt[40] = "n/a";
+    char g_telemetry_vo_delayed[40] = "n/a";
+    char g_telemetry_mistimed[40] = "n/a";
+    double g_telemetry_bitrate_mbps = -1.0;
+    double g_telemetry_cache_secs = -1.0;
+    bool g_block_for_target_time = false;
+    bool g_render_on_update = true;
 
-    std::snprintf(g_state.error, sizeof(g_state.error), "%s: %s",
-                  operation, mpv_error_string(error));
-}
+    std::string g_requested_hwdec = "auto";
 
-void* get_gl_proc_address(void*, const char* name)
-{
+    int g_mpv_log_lines = 0;
+    constexpr int kMpvLogLineCap = 150;
+    bool g_hwdec_warned = false;
 
-    return reinterpret_cast<void*>(glfwGetProcAddress(name));
-}
+    int g_resync_outstanding = 0;
+    std::chrono::steady_clock::time_point g_resync_start = {};
+    std::atomic<bool> g_render_update_pending{true};
+    bool g_force_next_render = true;
+    bool g_rendered_since_swap = false;
+    bool g_report_every_swap = true;
+    unsigned long long g_render_skip_count = 0;
+    std::chrono::steady_clock::time_point g_last_render_time = {};
+    constexpr std::chrono::milliseconds kRenderSafetyInterval(500);
 
-bool load_opengl_functions(void)
-{
+    bool g_vr_preview_enabled = false;
+    bool g_vr_preview_suppressed = false;
+    float g_vr_preview_yaw = 0.0f;
+    float g_vr_preview_pitch = 0.0f;
+    float g_vr_preview_camera_fov = 90.0f;
 
-    g_gl.gen_framebuffers = reinterpret_cast<OpenGlFunctions::GenFramebuffers>(glfwGetProcAddress("glGenFramebuffers"));
-    g_gl.bind_framebuffer = reinterpret_cast<OpenGlFunctions::BindFramebuffer>(glfwGetProcAddress("glBindFramebuffer"));
-    g_gl.framebuffer_texture_2d = reinterpret_cast<OpenGlFunctions::FramebufferTexture2D>(glfwGetProcAddress("glFramebufferTexture2D"));
-    g_gl.check_framebuffer_status = reinterpret_cast<OpenGlFunctions::CheckFramebufferStatus>(glfwGetProcAddress("glCheckFramebufferStatus"));
-    g_gl.delete_framebuffers = reinterpret_cast<OpenGlFunctions::DeleteFramebuffers>(glfwGetProcAddress("glDeleteFramebuffers"));
-    g_gl.blit_framebuffer = reinterpret_cast<OpenGlFunctions::BlitFramebuffer>(glfwGetProcAddress("glBlitFramebuffer"));
-
-    g_gl.gen_buffers = reinterpret_cast<OpenGlFunctions::GenBuffers>(glfwGetProcAddress("glGenBuffers"));
-    g_gl.delete_buffers = reinterpret_cast<OpenGlFunctions::DeleteBuffers>(glfwGetProcAddress("glDeleteBuffers"));
-    g_gl.bind_buffer = reinterpret_cast<OpenGlFunctions::BindBuffer>(glfwGetProcAddress("glBindBuffer"));
-    g_gl.buffer_data = reinterpret_cast<OpenGlFunctions::BufferData>(glfwGetProcAddress("glBufferData"));
-    g_gl.map_buffer_range = reinterpret_cast<OpenGlFunctions::MapBufferRange>(glfwGetProcAddress("glMapBufferRange"));
-    g_gl.map_buffer = reinterpret_cast<OpenGlFunctions::MapBuffer>(glfwGetProcAddress("glMapBuffer"));
-    g_gl.unmap_buffer = reinterpret_cast<OpenGlFunctions::UnmapBuffer>(glfwGetProcAddress("glUnmapBuffer"));
-    g_gl.fence_sync = reinterpret_cast<OpenGlFunctions::FenceSync>(glfwGetProcAddress("glFenceSync"));
-    g_gl.client_wait_sync = reinterpret_cast<OpenGlFunctions::ClientWaitSync>(glfwGetProcAddress("glClientWaitSync"));
-    g_gl.delete_sync = reinterpret_cast<OpenGlFunctions::DeleteSync>(glfwGetProcAddress("glDeleteSync"));
-
-    // PBOs without fences cannot be polled safely, so both are required; otherwise the
-    // original synchronous glReadPixels path stays in use.
-    g_async_readback_supported =
-        g_gl.blit_framebuffer && g_gl.gen_buffers && g_gl.delete_buffers && g_gl.bind_buffer &&
-        g_gl.buffer_data && g_gl.unmap_buffer &&
-        (g_gl.map_buffer_range || g_gl.map_buffer) &&
-        g_gl.fence_sync && g_gl.client_wait_sync && g_gl.delete_sync;
-    g_async_readback_failed = false;
-    app_log("media", "analysis readback mode: %s",
-            g_async_readback_supported ? "async (PBO ring + fences)" : "synchronous (PBO/sync entry points missing)");
-
-    return g_gl.gen_framebuffers && g_gl.bind_framebuffer &&
-           g_gl.framebuffer_texture_2d && g_gl.check_framebuffer_status &&
-           g_gl.delete_framebuffers;
-}
-
-bool create_render_target(int width, int height)
-{
-
-    if (width <= 0 || height <= 0)
+    void on_mpv_render_update(void*)
     {
 
-        return false;
+        g_render_update_pending.store(true, std::memory_order_release);
     }
 
-    if (g_video_texture != 0 && g_texture_width == width && g_texture_height == height)
+    constexpr int kAnalysisPboCount = 3;
+
+    struct AnalysisPboSlot
     {
 
-        return true;
+        GLuint pbo = 0;
+        OpenGlFunctions::GlSyncHandle fence = nullptr;
+        bool in_flight = false;
+        unsigned long long sequence = 0;
+        MediaAnalysisFrameTag tag = {};
+        std::chrono::steady_clock::time_point queued_at = {};
+    };
+
+    AnalysisPboSlot g_analysis_slots[kAnalysisPboCount];
+    int g_analysis_pbo_width = 0;
+    int g_analysis_pbo_height = 0;
+    unsigned long long g_analysis_sequence = 0;
+    bool g_async_readback_supported = false;
+    bool g_async_readback_failed = false;
+
+    std::chrono::steady_clock::time_point g_async_stats_start = {};
+
+    unsigned long long g_async_queued = 0;
+    unsigned long long g_async_harvested = 0;
+    unsigned long long g_async_busy_skips = 0;
+    unsigned long long g_async_superseded = 0;
+    unsigned long long g_async_discarded = 0;
+
+    double g_async_queue_total_ms = 0.0;
+    double g_async_queue_max_ms = 0.0;
+    double g_async_map_total_ms = 0.0;
+    double g_async_map_max_ms = 0.0;
+    double g_async_latency_total_ms = 0.0;
+    double g_async_latency_max_ms = 0.0;
+
+    void publish_state_snapshot(void)
+    {
+
+        std::lock_guard<std::mutex> lock(g_state_snapshot_mutex);
+        g_state_snapshot = g_state;
     }
 
-    if (g_video_texture != 0)
+    std::string env_string(const char* name, const char* fallback)
     {
 
-        glDeleteTextures(1, &g_video_texture);
-        g_video_texture = 0;
-        g_state.video_texture = 0;
-    }
-    if (g_framebuffer != 0)
-    {
-
-        g_gl.delete_framebuffers(1, &g_framebuffer);
-        g_framebuffer = 0;
-    }
-
-    glGenTextures(1, &g_video_texture);
-    glBindTexture(GL_TEXTURE_2D, g_video_texture);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-    glBindTexture(GL_TEXTURE_2D, 0);
-
-    g_gl.gen_framebuffers(1, &g_framebuffer);
-    g_gl.bind_framebuffer(GL_FRAMEBUFFER, g_framebuffer);
-    g_gl.framebuffer_texture_2d(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                                GL_TEXTURE_2D, g_video_texture, 0);
-    const GLenum framebuffer_status = g_gl.check_framebuffer_status(GL_FRAMEBUFFER);
-    g_gl.bind_framebuffer(GL_FRAMEBUFFER, 0);
-
-    if (framebuffer_status != GL_FRAMEBUFFER_COMPLETE)
-    {
-
-        set_error("Could not create the OpenGL video framebuffer.");
-        glDeleteTextures(1, &g_video_texture);
-        g_gl.delete_framebuffers(1, &g_framebuffer);
-        g_video_texture = 0;
-        g_framebuffer = 0;
-        return false;
-    }
-
-    g_texture_width = width;
-    g_texture_height = height;
-    g_state.video_texture = g_video_texture;
-    return true;
-}
-
-// The part of the render target PowerShot analysis reads, in render-target pixels.
-struct AnalysisRect
-{
-    int x0 = 0;
-    int y0 = 0;
-    int x1 = 0;
-    int y1 = 0;
-};
-
-// Mono video: the whole render target, exactly as before. Stereo video (side by side / top
-// bottom): only the left eye, cut out of the video's own rectangle (mpv draws the video aspect-fit
-// and centred inside the window-sized render target). The video's top row is at GL row 0 of the
-// target (the target is shown with default UVs and mpv renders with flip_y=0), so picture
-// coordinates map straight onto target coordinates. The maths lives in video_format.cpp.
-AnalysisRect analysis_source_rect(void)
-{
-
-    const VideoFormat format = video_format_get();
-    const PixelRect pixels = video_format_analysis_rect(format, g_state.video_width, g_state.video_height,
-                                                        g_texture_width, g_texture_height);
-    AnalysisRect rect;
-    rect.x0 = pixels.x0;
-    rect.y0 = pixels.y0;
-    rect.x1 = pixels.x1;
-    rect.y1 = pixels.y1;
-
-    if (format.stereo != VrStereo::Mono)
-    {
-
-        static AnalysisRect last_logged;
-        if (rect.x0 != last_logged.x0 || rect.y0 != last_logged.y0 ||
-            rect.x1 != last_logged.x1 || rect.y1 != last_logged.y1)
+        char buffer[64] = {};
+        const DWORD length = GetEnvironmentVariableA(name, buffer, static_cast<DWORD>(sizeof(buffer)));
+        
+        if (length == 0 || length >= sizeof(buffer))
         {
 
-            app_log("media", "analysis region: x %d..%d y %d..%d of %dx%d render target (%s, left eye)",
-                    rect.x0, rect.x1, rect.y0, rect.y1, g_texture_width, g_texture_height,
-                    video_format_stereo_name(format.stereo));
-            last_logged = rect;
+
+            return fallback;
         }
-    }
-    return rect;
-}
 
-// Creates (or re-creates after a size change) the small framebuffer the video frame is
-// downscaled into before readback. Shared by the synchronous and asynchronous paths.
-bool ensure_analysis_target(int width, int height)
-{
-
-    if (g_analysis_framebuffer && g_analysis_texture &&
-        g_analysis_target_width == width && g_analysis_target_height == height)
-    {
-
-        return true;
+        return std::string(buffer, length);
     }
 
-    if (g_analysis_framebuffer)
+    void set_error(const char* message)
     {
 
-        g_gl.delete_framebuffers(1, &g_analysis_framebuffer);
-        g_analysis_framebuffer = 0;
-    }
-    if (g_analysis_texture)
-    {
-
-        glDeleteTextures(1, &g_analysis_texture);
-        g_analysis_texture = 0;
-    }
-    g_analysis_target_width = 0;
-    g_analysis_target_height = 0;
-
-    glGenTextures(1, &g_analysis_texture);
-    glBindTexture(GL_TEXTURE_2D, g_analysis_texture);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0,
-                 GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-    glBindTexture(GL_TEXTURE_2D, 0);
-
-    GLint previous_framebuffer = 0;
-    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previous_framebuffer);
-    g_gl.gen_framebuffers(1, &g_analysis_framebuffer);
-    g_gl.bind_framebuffer(GL_FRAMEBUFFER, g_analysis_framebuffer);
-    g_gl.framebuffer_texture_2d(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                                GL_TEXTURE_2D, g_analysis_texture, 0);
-    const GLenum status = g_gl.check_framebuffer_status(GL_FRAMEBUFFER);
-    g_gl.bind_framebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(previous_framebuffer));
-    if (status != GL_FRAMEBUFFER_COMPLETE)
-    {
-
-        glDeleteTextures(1, &g_analysis_texture);
-        g_gl.delete_framebuffers(1, &g_analysis_framebuffer);
-        g_analysis_texture = 0;
-        g_analysis_framebuffer = 0;
-        return false;
+        std::snprintf(g_state.error, sizeof(g_state.error), "%s", message ? message : "Unknown media error.");
     }
 
-    g_analysis_target_width = width;
-    g_analysis_target_height = height;
-    return true;
-}
-
-void release_analysis_slot(AnalysisPboSlot& slot)
-{
-
-    if (slot.fence && g_gl.delete_sync)
+    void set_mpv_error(const char* operation, int error)
     {
 
-        g_gl.delete_sync(slot.fence);
-    }
-    slot.fence = nullptr;
-    slot.in_flight = false;
-}
-
-// Drops every in-flight readback without waiting for it. Safe to call at any time on the GL thread.
-void discard_analysis_readbacks(void)
-{
-
-    for (AnalysisPboSlot& slot : g_analysis_slots)
-    {
-
-        if (slot.in_flight)
-        {
-
-            release_analysis_slot(slot);
-            ++g_async_discarded;
-        }
-    }
-}
-
-void destroy_analysis_resources(void)
-{
-
-    for (AnalysisPboSlot& slot : g_analysis_slots)
-    {
-
-        release_analysis_slot(slot);
-        if (slot.pbo && g_gl.delete_buffers)
-        {
-
-            g_gl.delete_buffers(1, &slot.pbo);
-        }
-        slot.pbo = 0;
-    }
-    g_analysis_pbo_width = 0;
-    g_analysis_pbo_height = 0;
-
-    if (g_analysis_framebuffer && g_gl.delete_framebuffers)
-    {
-
-        g_gl.delete_framebuffers(1, &g_analysis_framebuffer);
-    }
-    if (g_analysis_texture)
-    {
-
-        glDeleteTextures(1, &g_analysis_texture);
-    }
-    g_analysis_framebuffer = 0;
-    g_analysis_texture = 0;
-    g_analysis_target_width = 0;
-    g_analysis_target_height = 0;
-}
-
-// Leaves GL_PIXEL_PACK_BUFFER bound to 0 on success; the caller restores the previous binding.
-bool ensure_analysis_pbos(int width, int height)
-{
-
-    if (g_analysis_slots[0].pbo != 0 && g_analysis_pbo_width == width && g_analysis_pbo_height == height)
-    {
-
-        return true;
+        std::snprintf(g_state.error, sizeof(g_state.error), "%s: %s",
+                    operation, mpv_error_string(error));
     }
 
-    for (AnalysisPboSlot& slot : g_analysis_slots)
+    void* get_gl_proc_address(void*, const char* name)
     {
 
-        release_analysis_slot(slot);
-        if (slot.pbo)
-        {
-
-            g_gl.delete_buffers(1, &slot.pbo);
-            slot.pbo = 0;
-        }
+        return reinterpret_cast<void*>(glfwGetProcAddress(name));
     }
-    g_analysis_pbo_width = 0;
-    g_analysis_pbo_height = 0;
 
-    const ptrdiff_t byte_count = static_cast<ptrdiff_t>(width) * height * 4;
-    for (AnalysisPboSlot& slot : g_analysis_slots)
+    bool load_opengl_functions(void)
     {
 
-        g_gl.gen_buffers(1, &slot.pbo);
-        if (!slot.pbo)
+        g_gl.gen_framebuffers = reinterpret_cast<OpenGlFunctions::GenFramebuffers>(glfwGetProcAddress("glGenFramebuffers"));
+        g_gl.bind_framebuffer = reinterpret_cast<OpenGlFunctions::BindFramebuffer>(glfwGetProcAddress("glBindFramebuffer"));
+        g_gl.framebuffer_texture_2d = reinterpret_cast<OpenGlFunctions::FramebufferTexture2D>(glfwGetProcAddress("glFramebufferTexture2D"));
+        g_gl.check_framebuffer_status = reinterpret_cast<OpenGlFunctions::CheckFramebufferStatus>(glfwGetProcAddress("glCheckFramebufferStatus"));
+        g_gl.delete_framebuffers = reinterpret_cast<OpenGlFunctions::DeleteFramebuffers>(glfwGetProcAddress("glDeleteFramebuffers"));
+        g_gl.blit_framebuffer = reinterpret_cast<OpenGlFunctions::BlitFramebuffer>(glfwGetProcAddress("glBlitFramebuffer"));
+
+        g_gl.gen_buffers = reinterpret_cast<OpenGlFunctions::GenBuffers>(glfwGetProcAddress("glGenBuffers"));
+        g_gl.delete_buffers = reinterpret_cast<OpenGlFunctions::DeleteBuffers>(glfwGetProcAddress("glDeleteBuffers"));
+        g_gl.bind_buffer = reinterpret_cast<OpenGlFunctions::BindBuffer>(glfwGetProcAddress("glBindBuffer"));
+        g_gl.buffer_data = reinterpret_cast<OpenGlFunctions::BufferData>(glfwGetProcAddress("glBufferData"));
+        g_gl.map_buffer_range = reinterpret_cast<OpenGlFunctions::MapBufferRange>(glfwGetProcAddress("glMapBufferRange"));
+        g_gl.map_buffer = reinterpret_cast<OpenGlFunctions::MapBuffer>(glfwGetProcAddress("glMapBuffer"));
+        g_gl.unmap_buffer = reinterpret_cast<OpenGlFunctions::UnmapBuffer>(glfwGetProcAddress("glUnmapBuffer"));
+        g_gl.fence_sync = reinterpret_cast<OpenGlFunctions::FenceSync>(glfwGetProcAddress("glFenceSync"));
+        g_gl.client_wait_sync = reinterpret_cast<OpenGlFunctions::ClientWaitSync>(glfwGetProcAddress("glClientWaitSync"));
+        g_gl.delete_sync = reinterpret_cast<OpenGlFunctions::DeleteSync>(glfwGetProcAddress("glDeleteSync"));
+
+        g_async_readback_supported =
+            g_gl.blit_framebuffer && g_gl.gen_buffers && g_gl.delete_buffers && g_gl.bind_buffer &&
+            g_gl.buffer_data && g_gl.unmap_buffer &&
+            (g_gl.map_buffer_range || g_gl.map_buffer) &&
+            g_gl.fence_sync && g_gl.client_wait_sync && g_gl.delete_sync;
+        g_async_readback_failed = false;
+        app_log("media", "analysis readback mode: %s",
+                g_async_readback_supported ? "async (PBO ring + fences)" : "synchronous (PBO/sync entry points missing)");
+
+        return g_gl.gen_framebuffers && g_gl.bind_framebuffer &&
+            g_gl.framebuffer_texture_2d && g_gl.check_framebuffer_status &&
+            g_gl.delete_framebuffers;
+    }
+
+    bool create_render_target(int width, int height)
+    {
+
+        if (width <= 0 || height <= 0)
         {
 
             return false;
         }
-        g_gl.bind_buffer(GL_PIXEL_PACK_BUFFER, slot.pbo);
-        g_gl.buffer_data(GL_PIXEL_PACK_BUFFER, byte_count, nullptr, GL_STREAM_READ);
+
+        if (g_video_texture != 0 && g_texture_width == width && g_texture_height == height)
+        {
+
+            return true;
+        }
+
+        if (g_video_texture != 0)
+        {
+
+            glDeleteTextures(1, &g_video_texture);
+            g_video_texture = 0;
+            g_state.video_texture = 0;
+        }
+
+        if (g_framebuffer != 0)
+        {
+
+            g_gl.delete_framebuffers(1, &g_framebuffer);
+            g_framebuffer = 0;
+        }
+
+        glGenTextures(1, &g_video_texture);
+        glBindTexture(GL_TEXTURE_2D, g_video_texture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glBindTexture(GL_TEXTURE_2D, 0);
+
+        g_gl.gen_framebuffers(1, &g_framebuffer);
+        g_gl.bind_framebuffer(GL_FRAMEBUFFER, g_framebuffer);
+        g_gl.framebuffer_texture_2d(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                    GL_TEXTURE_2D, g_video_texture, 0);
+        const GLenum framebuffer_status = g_gl.check_framebuffer_status(GL_FRAMEBUFFER);
+        g_gl.bind_framebuffer(GL_FRAMEBUFFER, 0);
+
+        if (framebuffer_status != GL_FRAMEBUFFER_COMPLETE)
+        {
+
+            set_error("Could not create the OpenGL video framebuffer.");
+            glDeleteTextures(1, &g_video_texture);
+            g_gl.delete_framebuffers(1, &g_framebuffer);
+            g_video_texture = 0;
+            g_framebuffer = 0;
+            return false;
+        }
+
+        g_texture_width = width;
+        g_texture_height = height;
+        g_state.video_texture = g_video_texture;
+        return true;
     }
-    g_gl.bind_buffer(GL_PIXEL_PACK_BUFFER, 0);
 
-    g_analysis_pbo_width = width;
-    g_analysis_pbo_height = height;
-    return true;
-}
+    struct AnalysisRect
+    {
+        int x0 = 0;
+        int y0 = 0;
+        int x1 = 0;
+        int y1 = 0;
+    };
 
-void log_async_stats_if_due(void)
-{
-
-    const auto now = std::chrono::steady_clock::now();
-    if (g_async_stats_start.time_since_epoch().count() == 0)
+    AnalysisRect analysis_source_rect(void)
     {
 
+        const VideoFormat format = video_format_get();
+        const PixelRect pixels = video_format_analysis_rect(format, g_state.video_width, g_state.video_height,
+                                                            g_texture_width, g_texture_height);
+        AnalysisRect rect;
+        rect.x0 = pixels.x0;
+        rect.y0 = pixels.y0;
+        rect.x1 = pixels.x1;
+        rect.y1 = pixels.y1;
+
+        if (format.stereo != VrStereo::Mono)
+        {
+
+            static AnalysisRect last_logged;
+            
+            if (rect.x0 != last_logged.x0 || rect.y0 != last_logged.y0 ||
+                rect.x1 != last_logged.x1 || rect.y1 != last_logged.y1)
+            {
+
+                app_log("media", "analysis region: x %d..%d y %d..%d of %dx%d render target (%s, left eye)",
+                        rect.x0, rect.x1, rect.y0, rect.y1, g_texture_width, g_texture_height,
+                        video_format_stereo_name(format.stereo));
+                last_logged = rect;
+            }
+        }
+
+        return rect;
+    }
+
+    bool ensure_analysis_target(int width, int height)
+    {
+
+        if (g_analysis_framebuffer && g_analysis_texture &&
+            g_analysis_target_width == width && g_analysis_target_height == height)
+        {
+
+            return true;
+        }
+
+        if (g_analysis_framebuffer)
+        {
+
+            g_gl.delete_framebuffers(1, &g_analysis_framebuffer);
+            g_analysis_framebuffer = 0;
+        }
+        if (g_analysis_texture)
+        {
+
+            glDeleteTextures(1, &g_analysis_texture);
+            g_analysis_texture = 0;
+        }
+
+        g_analysis_target_width = 0;
+        g_analysis_target_height = 0;
+
+        glGenTextures(1, &g_analysis_texture);
+        glBindTexture(GL_TEXTURE_2D, g_analysis_texture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0,
+                    GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glBindTexture(GL_TEXTURE_2D, 0);
+
+        GLint previous_framebuffer = 0;
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previous_framebuffer);
+        g_gl.gen_framebuffers(1, &g_analysis_framebuffer);
+        g_gl.bind_framebuffer(GL_FRAMEBUFFER, g_analysis_framebuffer);
+        g_gl.framebuffer_texture_2d(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                    GL_TEXTURE_2D, g_analysis_texture, 0);
+        const GLenum status = g_gl.check_framebuffer_status(GL_FRAMEBUFFER);
+        g_gl.bind_framebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(previous_framebuffer));
+        if (status != GL_FRAMEBUFFER_COMPLETE)
+        {
+
+            glDeleteTextures(1, &g_analysis_texture);
+            g_gl.delete_framebuffers(1, &g_analysis_framebuffer);
+            g_analysis_texture = 0;
+            g_analysis_framebuffer = 0;
+            return false;
+        }
+
+        g_analysis_target_width = width;
+        g_analysis_target_height = height;
+
+        return true;
+    }
+
+    void release_analysis_slot(AnalysisPboSlot& slot)
+    {
+
+        if (slot.fence && g_gl.delete_sync)
+        {
+
+            g_gl.delete_sync(slot.fence);
+        }
+
+        slot.fence = nullptr;
+        slot.in_flight = false;
+    }
+
+    void discard_analysis_readbacks(void)
+    {
+
+        for (AnalysisPboSlot& slot : g_analysis_slots)
+        {
+
+            if (slot.in_flight)
+            {
+
+                release_analysis_slot(slot);
+                ++g_async_discarded;
+            }
+        }
+    }
+
+    void destroy_analysis_resources(void)
+    {
+
+        for (AnalysisPboSlot& slot : g_analysis_slots)
+        {
+
+            release_analysis_slot(slot);
+            if (slot.pbo && g_gl.delete_buffers)
+            {
+
+                g_gl.delete_buffers(1, &slot.pbo);
+            }
+            slot.pbo = 0;
+        }
+
+        g_analysis_pbo_width = 0;
+        g_analysis_pbo_height = 0;
+
+        if (g_analysis_framebuffer && g_gl.delete_framebuffers)
+        {
+
+            g_gl.delete_framebuffers(1, &g_analysis_framebuffer);
+        }
+
+        if (g_analysis_texture)
+        {
+
+            glDeleteTextures(1, &g_analysis_texture);
+        }
+
+        g_analysis_framebuffer = 0;
+        g_analysis_texture = 0;
+        g_analysis_target_width = 0;
+        g_analysis_target_height = 0;
+    }
+
+    bool ensure_analysis_pbos(int width, int height)
+    {
+
+        if (g_analysis_slots[0].pbo != 0 && g_analysis_pbo_width == width && g_analysis_pbo_height == height)
+        {
+
+            return true;
+        }
+
+        for (AnalysisPboSlot& slot : g_analysis_slots)
+        {
+
+            release_analysis_slot(slot);
+            if (slot.pbo)
+            {
+
+                g_gl.delete_buffers(1, &slot.pbo);
+                slot.pbo = 0;
+            }
+        }
+
+        g_analysis_pbo_width = 0;
+        g_analysis_pbo_height = 0;
+
+        const ptrdiff_t byte_count = static_cast<ptrdiff_t>(width) * height * 4;
+        for (AnalysisPboSlot& slot : g_analysis_slots)
+        {
+
+            g_gl.gen_buffers(1, &slot.pbo);
+            
+            if (!slot.pbo)
+            {
+
+                return false;
+            }
+
+            g_gl.bind_buffer(GL_PIXEL_PACK_BUFFER, slot.pbo);
+            g_gl.buffer_data(GL_PIXEL_PACK_BUFFER, byte_count, nullptr, GL_STREAM_READ);
+        }
+
+        g_gl.bind_buffer(GL_PIXEL_PACK_BUFFER, 0);
+
+        g_analysis_pbo_width = width;
+        g_analysis_pbo_height = height;
+
+        return true;
+    }
+
+    void log_async_stats_if_due(void)
+    {
+
+        const auto now = std::chrono::steady_clock::now();
+
+        if (g_async_stats_start.time_since_epoch().count() == 0)
+        {
+
+            g_async_stats_start = now;
+
+            return;
+        }
+        if (now - g_async_stats_start < std::chrono::seconds(5))
+        {
+
+            return;
+        }
+
+        app_log("media", "analysis async readback stats: queued=%llu harvested=%llu busy_skips=%llu superseded=%llu discarded=%llu "
+                "queue_avg=%.3fms queue_max=%.3fms map_avg=%.3fms map_max=%.3fms latency_avg=%.1fms latency_max=%.1fms",
+                g_async_queued, g_async_harvested, g_async_busy_skips, g_async_superseded, g_async_discarded,
+                g_async_queued ? g_async_queue_total_ms / g_async_queued : 0.0, g_async_queue_max_ms,
+                g_async_harvested ? g_async_map_total_ms / g_async_harvested : 0.0, g_async_map_max_ms,
+                g_async_harvested ? g_async_latency_total_ms / g_async_harvested : 0.0, g_async_latency_max_ms);
         g_async_stats_start = now;
-        return;
-    }
-    if (now - g_async_stats_start < std::chrono::seconds(5))
-    {
-
-        return;
+        g_async_queued = g_async_harvested = g_async_busy_skips = g_async_superseded = g_async_discarded = 0;
+        g_async_queue_total_ms = g_async_queue_max_ms = 0.0;
+        g_async_map_total_ms = g_async_map_max_ms = 0.0;
+        g_async_latency_total_ms = g_async_latency_max_ms = 0.0;
     }
 
-    app_log("media", "analysis async readback stats: queued=%llu harvested=%llu busy_skips=%llu superseded=%llu discarded=%llu "
-            "queue_avg=%.3fms queue_max=%.3fms map_avg=%.3fms map_max=%.3fms latency_avg=%.1fms latency_max=%.1fms",
-            g_async_queued, g_async_harvested, g_async_busy_skips, g_async_superseded, g_async_discarded,
-            g_async_queued ? g_async_queue_total_ms / g_async_queued : 0.0, g_async_queue_max_ms,
-            g_async_harvested ? g_async_map_total_ms / g_async_harvested : 0.0, g_async_map_max_ms,
-            g_async_harvested ? g_async_latency_total_ms / g_async_harvested : 0.0, g_async_latency_max_ms);
-    g_async_stats_start = now;
-    g_async_queued = g_async_harvested = g_async_busy_skips = g_async_superseded = g_async_discarded = 0;
-    g_async_queue_total_ms = g_async_queue_max_ms = 0.0;
-    g_async_map_total_ms = g_async_map_max_ms = 0.0;
-    g_async_latency_total_ms = g_async_latency_max_ms = 0.0;
-}
-
-// Asks mpv for every tracked property without waiting. Property-change events are only sent
-// when a value differs from the one last reported, so this re-syncs the state when a new file
-// loads (e.g. pause/size/fps unchanged from the previous file). The replies come back as
-// MPV_EVENT_GET_PROPERTY_REPLY events and go through handle_property_change(); the UI thread
-// never blocks on mpv's core thread here (the old synchronous version cost 125-510 ms).
-void request_property_resync(void)
-{
-
-    if (!g_mpv)
+    void request_property_resync(void)
     {
 
-        return;
-    }
-
-    struct Request
-    {
-        const char* name;
-        mpv_format format;
-    };
-    static const Request requests[] = {
-        {"time-pos", MPV_FORMAT_DOUBLE},
-        {"duration", MPV_FORMAT_DOUBLE},
-        {"volume", MPV_FORMAT_DOUBLE},
-        {"container-fps", MPV_FORMAT_DOUBLE},
-        {"pause", MPV_FORMAT_FLAG},
-        {"mute", MPV_FORMAT_FLAG},
-        {"video-params/w", MPV_FORMAT_INT64},
-        {"video-params/h", MPV_FORMAT_INT64},
-        {"video-codec", MPV_FORMAT_STRING},
-    };
-
-    g_resync_outstanding = 0;
-    g_resync_start = std::chrono::steady_clock::now();
-    for (const Request& request : requests)
-    {
-
-        if (mpv_get_property_async(g_mpv, 1, request.name, request.format) >= 0)
+        if (!g_mpv)
         {
 
-            ++g_resync_outstanding;
+            return;
         }
-    }
-}
 
-void note_resync_reply(void)
-{
-
-    if (g_resync_outstanding > 0 && --g_resync_outstanding == 0)
-    {
-
-        app_log("media", "FILE_LOADED property resync completed in %.2fms (async, UI not blocked)",
-                std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - g_resync_start).count());
-    }
-}
-
-void set_telemetry_string(char* destination, size_t size, const mpv_event_property* prop)
-{
-
-    if (prop->format == MPV_FORMAT_STRING && prop->data && *static_cast<char**>(prop->data))
-    {
-
-        std::snprintf(destination, size, "%s", *static_cast<char**>(prop->data));
-    }
-    else
-    {
-
-        std::snprintf(destination, size, "n/a");
-    }
-}
-
-// Applies one observed property change to the UI-owned state. Runs on the UI thread from
-// media_player_update(); never blocks on mpv.
-void handle_property_change(const mpv_event_property* prop)
-{
-
-    if (!prop || !prop->name)
-    {
-
-        return;
-    }
-    const char* name = prop->name;
-
-    if (std::strcmp(name, "hwdec-current") == 0)
-    {
-
-        char previous[sizeof(g_telemetry_hwdec)];
-        std::snprintf(previous, sizeof(previous), "%s", g_telemetry_hwdec);
-        set_telemetry_string(g_telemetry_hwdec, sizeof(g_telemetry_hwdec), prop);
-        if (std::strcmp(previous, g_telemetry_hwdec) != 0)
+        struct Request
         {
 
-            app_log("media", "hwdec-current: %s -> %s (requested %s)",
-                    previous, g_telemetry_hwdec, g_requested_hwdec.c_str());
-        }
-        return;
-    }
-    if (std::strcmp(name, "decoder-frame-drop-count") == 0)
-    {
+            const char* name;
+            mpv_format format;
+        };
 
-        set_telemetry_string(g_telemetry_decoder_drops, sizeof(g_telemetry_decoder_drops), prop);
-        return;
-    }
-    if (std::strcmp(name, "frame-drop-count") == 0)
-    {
+        static const Request requests[] = {
+            {"time-pos", MPV_FORMAT_DOUBLE},
+            {"duration", MPV_FORMAT_DOUBLE},
+            {"volume", MPV_FORMAT_DOUBLE},
+            {"container-fps", MPV_FORMAT_DOUBLE},
+            {"pause", MPV_FORMAT_FLAG},
+            {"mute", MPV_FORMAT_FLAG},
+            {"video-params/w", MPV_FORMAT_INT64},
+            {"video-params/h", MPV_FORMAT_INT64},
+            {"video-codec", MPV_FORMAT_STRING},
+        };
 
-        set_telemetry_string(g_telemetry_vo_drops, sizeof(g_telemetry_vo_drops), prop);
-        return;
-    }
-    if (std::strcmp(name, "estimated-vf-fps") == 0)
-    {
+        g_resync_outstanding = 0;
+        g_resync_start = std::chrono::steady_clock::now();
 
-        set_telemetry_string(g_telemetry_estimated_fps, sizeof(g_telemetry_estimated_fps), prop);
-        return;
-    }
-    if (std::strcmp(name, "video-params/pixelformat") == 0)
-    {
-
-        set_telemetry_string(g_telemetry_pixfmt, sizeof(g_telemetry_pixfmt), prop);
-        return;
-    }
-    if (std::strcmp(name, "video-params/hw-pixelformat") == 0)
-    {
-
-        set_telemetry_string(g_telemetry_hw_pixfmt, sizeof(g_telemetry_hw_pixfmt), prop);
-        return;
-    }
-    if (std::strcmp(name, "vo-delayed-frame-count") == 0)
-    {
-
-        set_telemetry_string(g_telemetry_vo_delayed, sizeof(g_telemetry_vo_delayed), prop);
-        return;
-    }
-    if (std::strcmp(name, "mistimed-frame-count") == 0)
-    {
-
-        set_telemetry_string(g_telemetry_mistimed, sizeof(g_telemetry_mistimed), prop);
-        return;
-    }
-    if (std::strcmp(name, "video-bitrate") == 0)
-    {
-
-        if (prop->format == MPV_FORMAT_DOUBLE && prop->data)
-        {
-            g_telemetry_bitrate_mbps = *static_cast<double*>(prop->data) / 1.0e6;
-        }
-        return;
-    }
-    if (std::strcmp(name, "demuxer-cache-duration") == 0)
-    {
-
-        if (prop->format == MPV_FORMAT_DOUBLE && prop->data)
-        {
-            g_telemetry_cache_secs = *static_cast<double*>(prop->data);
-        }
-        return;
-    }
-
-    // Like the old polling code, keep the previous value when a property becomes unavailable.
-    if (prop->format == MPV_FORMAT_NONE || !prop->data)
-    {
-
-        return;
-    }
-
-    if (prop->format == MPV_FORMAT_DOUBLE)
-    {
-
-        const double value = *static_cast<double*>(prop->data);
-        if (std::strcmp(name, "time-pos") == 0) g_state.position_seconds = value;
-        else if (std::strcmp(name, "duration") == 0) g_state.duration_seconds = value;
-        else if (std::strcmp(name, "volume") == 0) g_state.volume = value;
-        else if (std::strcmp(name, "container-fps") == 0) g_state.fps = value;
-    }
-    else if (prop->format == MPV_FORMAT_FLAG)
-    {
-
-        const bool value = *static_cast<int*>(prop->data) != 0;
-        if (std::strcmp(name, "pause") == 0) g_state.paused = value;
-        else if (std::strcmp(name, "mute") == 0) g_state.muted = value;
-    }
-    else if (prop->format == MPV_FORMAT_INT64)
-    {
-
-        const int value = static_cast<int>(*static_cast<int64_t*>(prop->data));
-        if (std::strcmp(name, "video-params/w") == 0) g_state.video_width = value;
-        else if (std::strcmp(name, "video-params/h") == 0) g_state.video_height = value;
-    }
-    else if (prop->format == MPV_FORMAT_STRING)
-    {
-
-        if (std::strcmp(name, "video-codec") == 0)
+        for (const Request& request : requests)
         {
 
-            std::snprintf(g_state.video_codec, sizeof(g_state.video_codec), "%s",
-                          *static_cast<char**>(prop->data));
+            if (mpv_get_property_async(g_mpv, 1, request.name, request.format) >= 0)
+            {
+
+                ++g_resync_outstanding;
+            }
         }
     }
-}
 
-void observe_properties(void)
-{
-
-    mpv_observe_property(g_mpv, 0, "time-pos", MPV_FORMAT_DOUBLE);
-    mpv_observe_property(g_mpv, 0, "duration", MPV_FORMAT_DOUBLE);
-    mpv_observe_property(g_mpv, 0, "volume", MPV_FORMAT_DOUBLE);
-    mpv_observe_property(g_mpv, 0, "container-fps", MPV_FORMAT_DOUBLE);
-    mpv_observe_property(g_mpv, 0, "pause", MPV_FORMAT_FLAG);
-    mpv_observe_property(g_mpv, 0, "mute", MPV_FORMAT_FLAG);
-    mpv_observe_property(g_mpv, 0, "video-params/w", MPV_FORMAT_INT64);
-    mpv_observe_property(g_mpv, 0, "video-params/h", MPV_FORMAT_INT64);
-    mpv_observe_property(g_mpv, 0, "video-codec", MPV_FORMAT_STRING);
-    mpv_observe_property(g_mpv, 0, "hwdec-current", MPV_FORMAT_STRING);
-    mpv_observe_property(g_mpv, 0, "decoder-frame-drop-count", MPV_FORMAT_STRING);
-    mpv_observe_property(g_mpv, 0, "frame-drop-count", MPV_FORMAT_STRING);
-    mpv_observe_property(g_mpv, 0, "estimated-vf-fps", MPV_FORMAT_STRING);
-    mpv_observe_property(g_mpv, 0, "video-params/pixelformat", MPV_FORMAT_STRING);
-    mpv_observe_property(g_mpv, 0, "video-params/hw-pixelformat", MPV_FORMAT_STRING);
-    mpv_observe_property(g_mpv, 0, "vo-delayed-frame-count", MPV_FORMAT_STRING);
-    mpv_observe_property(g_mpv, 0, "mistimed-frame-count", MPV_FORMAT_STRING);
-    mpv_observe_property(g_mpv, 0, "video-bitrate", MPV_FORMAT_DOUBLE);
-    mpv_observe_property(g_mpv, 0, "demuxer-cache-duration", MPV_FORMAT_DOUBLE);
-}
-
-void destroy_render_target(void)
-{
-
-    if (g_video_texture != 0)
+    void note_resync_reply(void)
     {
 
-        glDeleteTextures(1, &g_video_texture);
-        g_video_texture = 0;
+        if (g_resync_outstanding > 0 && --g_resync_outstanding == 0)
+        {
+
+            app_log("media", "FILE_LOADED property resync completed in %.2fms (async, UI not blocked)",
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - g_resync_start).count());
+        }
     }
-    if (g_framebuffer != 0 && g_gl.delete_framebuffers)
+
+    void set_telemetry_string(char* destination, size_t size, const mpv_event_property* prop)
     {
 
-        g_gl.delete_framebuffers(1, &g_framebuffer);
-        g_framebuffer = 0;
+        if (prop->format == MPV_FORMAT_STRING && prop->data && *static_cast<char**>(prop->data))
+        {
+
+            std::snprintf(destination, size, "%s", *static_cast<char**>(prop->data));
+        }
+        else
+        {
+
+            std::snprintf(destination, size, "n/a");
+        }
     }
-    g_texture_width = 0;
-    g_texture_height = 0;
-    g_state.video_texture = 0;
-}
+
+    void handle_property_change(const mpv_event_property* prop)
+    {
+
+        if (!prop || !prop->name)
+        {
+
+            return;
+        }
+
+        const char* name = prop->name;
+
+        if (std::strcmp(name, "hwdec-current") == 0)
+        {
+
+            char previous[sizeof(g_telemetry_hwdec)];
+            std::snprintf(previous, sizeof(previous), "%s", g_telemetry_hwdec);
+            set_telemetry_string(g_telemetry_hwdec, sizeof(g_telemetry_hwdec), prop);
+
+            if (std::strcmp(previous, g_telemetry_hwdec) != 0)
+            {
+
+                app_log("media", "hwdec-current: %s -> %s (requested %s)",
+                        previous, g_telemetry_hwdec, g_requested_hwdec.c_str());
+            }
+            return;
+        }
+
+        if (std::strcmp(name, "decoder-frame-drop-count") == 0)
+        {
+
+            set_telemetry_string(g_telemetry_decoder_drops, sizeof(g_telemetry_decoder_drops), prop);
+            return;
+        }
+
+        if (std::strcmp(name, "frame-drop-count") == 0)
+        {
+
+            set_telemetry_string(g_telemetry_vo_drops, sizeof(g_telemetry_vo_drops), prop);
+            return;
+        }
+
+        if (std::strcmp(name, "estimated-vf-fps") == 0)
+        {
+
+            set_telemetry_string(g_telemetry_estimated_fps, sizeof(g_telemetry_estimated_fps), prop);
+            return;
+        }
+
+        if (std::strcmp(name, "video-params/pixelformat") == 0)
+        {
+
+            set_telemetry_string(g_telemetry_pixfmt, sizeof(g_telemetry_pixfmt), prop);
+            return;
+        }
+
+        if (std::strcmp(name, "video-params/hw-pixelformat") == 0)
+        {
+
+            set_telemetry_string(g_telemetry_hw_pixfmt, sizeof(g_telemetry_hw_pixfmt), prop);
+            return;
+        }
+
+        if (std::strcmp(name, "vo-delayed-frame-count") == 0)
+        {
+
+            set_telemetry_string(g_telemetry_vo_delayed, sizeof(g_telemetry_vo_delayed), prop);
+            return;
+        }
+
+        if (std::strcmp(name, "mistimed-frame-count") == 0)
+        {
+
+            set_telemetry_string(g_telemetry_mistimed, sizeof(g_telemetry_mistimed), prop);
+            return;
+        }
+
+        if (std::strcmp(name, "video-bitrate") == 0)
+        {
+
+            if (prop->format == MPV_FORMAT_DOUBLE && prop->data)
+            {
+
+                g_telemetry_bitrate_mbps = *static_cast<double*>(prop->data) / 1.0e6;
+            }
+
+            return;
+        }
+
+        if (std::strcmp(name, "demuxer-cache-duration") == 0)
+        {
+
+            if (prop->format == MPV_FORMAT_DOUBLE && prop->data)
+            {
+
+                g_telemetry_cache_secs = *static_cast<double*>(prop->data);
+            }
+
+            return;
+        }
+
+        if (prop->format == MPV_FORMAT_NONE || !prop->data)
+        {
+
+            return;
+        }
+
+        if (prop->format == MPV_FORMAT_DOUBLE)
+        {
+
+            const double value = *static_cast<double*>(prop->data);
+
+            if (std::strcmp(name, "time-pos") == 0) g_state.position_seconds = value;
+            else if (std::strcmp(name, "duration") == 0) g_state.duration_seconds = value;
+            else if (std::strcmp(name, "volume") == 0) g_state.volume = value;
+            else if (std::strcmp(name, "container-fps") == 0) g_state.fps = value;
+        }
+        else if (prop->format == MPV_FORMAT_FLAG)
+        {
+
+            const bool value = *static_cast<int*>(prop->data) != 0;
+            if (std::strcmp(name, "pause") == 0) g_state.paused = value;
+            else if (std::strcmp(name, "mute") == 0) g_state.muted = value;
+        }
+        else if (prop->format == MPV_FORMAT_INT64)
+        {
+
+            const int value = static_cast<int>(*static_cast<int64_t*>(prop->data));
+            if (std::strcmp(name, "video-params/w") == 0) g_state.video_width = value;
+            else if (std::strcmp(name, "video-params/h") == 0) g_state.video_height = value;
+        }
+        else if (prop->format == MPV_FORMAT_STRING)
+        {
+
+            if (std::strcmp(name, "video-codec") == 0)
+            {
+
+                std::snprintf(g_state.video_codec, sizeof(g_state.video_codec), "%s",
+                            *static_cast<char**>(prop->data));
+            }
+        }
+    }
+
+    void observe_properties(void)
+    {
+
+        mpv_observe_property(g_mpv, 0, "time-pos", MPV_FORMAT_DOUBLE);
+        mpv_observe_property(g_mpv, 0, "duration", MPV_FORMAT_DOUBLE);
+        mpv_observe_property(g_mpv, 0, "volume", MPV_FORMAT_DOUBLE);
+        mpv_observe_property(g_mpv, 0, "container-fps", MPV_FORMAT_DOUBLE);
+        mpv_observe_property(g_mpv, 0, "pause", MPV_FORMAT_FLAG);
+        mpv_observe_property(g_mpv, 0, "mute", MPV_FORMAT_FLAG);
+        mpv_observe_property(g_mpv, 0, "video-params/w", MPV_FORMAT_INT64);
+        mpv_observe_property(g_mpv, 0, "video-params/h", MPV_FORMAT_INT64);
+        mpv_observe_property(g_mpv, 0, "video-codec", MPV_FORMAT_STRING);
+        mpv_observe_property(g_mpv, 0, "hwdec-current", MPV_FORMAT_STRING);
+        mpv_observe_property(g_mpv, 0, "decoder-frame-drop-count", MPV_FORMAT_STRING);
+        mpv_observe_property(g_mpv, 0, "frame-drop-count", MPV_FORMAT_STRING);
+        mpv_observe_property(g_mpv, 0, "estimated-vf-fps", MPV_FORMAT_STRING);
+        mpv_observe_property(g_mpv, 0, "video-params/pixelformat", MPV_FORMAT_STRING);
+        mpv_observe_property(g_mpv, 0, "video-params/hw-pixelformat", MPV_FORMAT_STRING);
+        mpv_observe_property(g_mpv, 0, "vo-delayed-frame-count", MPV_FORMAT_STRING);
+        mpv_observe_property(g_mpv, 0, "mistimed-frame-count", MPV_FORMAT_STRING);
+        mpv_observe_property(g_mpv, 0, "video-bitrate", MPV_FORMAT_DOUBLE);
+        mpv_observe_property(g_mpv, 0, "demuxer-cache-duration", MPV_FORMAT_DOUBLE);
+    }
+
+    void destroy_render_target(void)
+    {
+
+        if (g_video_texture != 0)
+        {
+
+            glDeleteTextures(1, &g_video_texture);
+            g_video_texture = 0;
+        }
+
+        if (g_framebuffer != 0 && g_gl.delete_framebuffers)
+        {
+
+            g_gl.delete_framebuffers(1, &g_framebuffer);
+            g_framebuffer = 0;
+        }
+
+        g_texture_width = 0;
+        g_texture_height = 0;
+        g_state.video_texture = 0;
+    }
 }
 
 bool media_player_initialize(void)
@@ -921,21 +922,22 @@ bool media_player_initialize(void)
     mpv_set_option_string(g_mpv, "vo", "libmpv");
     mpv_set_option_string(g_mpv, "terminal", "no");
     mpv_set_option_string(g_mpv, "msg-level", "all=warn");
-    // TRI_PLAYER_HWDEC overrides the decoder (e.g. d3d11va for zero-copy, d3d11va-copy, auto, no).
+
     const std::string hwdec_option = env_string("TRI_PLAYER_HWDEC", "auto");
     g_block_for_target_time = env_string("TRI_PLAYER_MPV_BLOCK", "0") == "1";
     g_render_on_update = env_string("TRI_PLAYER_RENDER_ON_UPDATE", "1") != "0";
     g_report_every_swap = env_string("TRI_PLAYER_REPORT_EVERY_SWAP", "1") != "0";
     g_requested_hwdec = hwdec_option;
+
     mpv_set_option_string(g_mpv, "hwdec", hwdec_option.c_str());
 
-    // TRI_PLAYER_MPV_OPTS="key=value;key=value" applies extra mpv options before initialisation,
-    // for experiments (e.g. "hwdec-extra-frames=1;vd-lavc-dr=no") without rebuilding.
     {
         const std::string extra_opts = env_string("TRI_PLAYER_MPV_OPTS", "");
         size_t pos = 0;
+
         while (pos < extra_opts.size())
         {
+
             size_t end = extra_opts.find(';', pos);
             if (end == std::string::npos) end = extra_opts.size();
             const std::string item = extra_opts.substr(pos, end - pos);
@@ -956,7 +958,6 @@ bool media_player_initialize(void)
     mpv_set_option_string(g_mpv, "osc", "no");
     mpv_set_option_string(g_mpv, "input-default-bindings", "no");
     mpv_set_option_string(g_mpv, "input-vo-keyboard", "no");
-    // The VR bar is the explicit start control: every new media item must wait paused.
     mpv_set_option_string(g_mpv, "pause", "yes");
 
     const int initialize_result = mpv_initialize(g_mpv);
@@ -966,11 +967,12 @@ bool media_player_initialize(void)
         set_mpv_error("libmpv initialization failed", initialize_result);
         mpv_terminate_destroy(g_mpv);
         g_mpv = nullptr;
+
         return false;
     }
 
     observe_properties();
-    // Do not subscribe to libmpv diagnostics unless the user explicitly enables logging.
+
     const std::string initial_log_level = app_log_is_enabled()
         ? env_string("TRI_PLAYER_MPV_LOG", "warn") : "no";
     mpv_request_log_messages(g_mpv, initial_log_level.c_str());
@@ -992,6 +994,7 @@ bool media_player_initialize(void)
         set_mpv_error("libmpv OpenGL renderer initialization failed", render_result);
         mpv_terminate_destroy(g_mpv);
         g_mpv = nullptr;
+
         return false;
     }
 
@@ -1005,9 +1008,12 @@ bool media_player_initialize(void)
 
     g_state.available = true;
     g_state.paused = true;
+
     publish_state_snapshot();
+
     app_log("media", "libmpv initialized; OpenGL render context ready");
     {
+
         const char* gl_renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
         const char* gl_vendor = reinterpret_cast<const char*>(glGetString(GL_VENDOR));
         const char* gl_version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
@@ -1015,20 +1021,24 @@ bool media_player_initialize(void)
                 gl_renderer ? gl_renderer : "?", gl_vendor ? gl_vendor : "?",
                 gl_version ? gl_version : "?");
     }
+
     return true;
 }
 
 void media_player_set_logging_enabled(bool enabled)
 {
+
     if (!g_mpv) return;
 
     if (enabled && app_log_is_enabled())
     {
+
         const std::string level = env_string("TRI_PLAYER_MPV_LOG", "warn");
         mpv_request_log_messages(g_mpv, level.c_str());
     }
     else
     {
+
         mpv_request_log_messages(g_mpv, "no");
     }
 }
@@ -1040,9 +1050,9 @@ void media_player_shutdown(void)
     if (g_render_context)
     {
 
-        // Stop libmpv from calling back before the context is destroyed.
         mpv_render_context_set_update_callback(g_render_context, nullptr, nullptr);
         mpv_render_context_free(g_render_context);
+
         g_render_context = nullptr;
     }
 
@@ -1063,6 +1073,7 @@ void media_player_shutdown(void)
     g_vr_preview_yaw = 0.0f;
     g_vr_preview_pitch = 0.0f;
     g_vr_preview_camera_fov = 90.0f;
+
     publish_state_snapshot();
 }
 
@@ -1079,6 +1090,7 @@ void media_player_update(void)
     {
 
         const mpv_event* event = mpv_wait_event(g_mpv, 0.0);
+
         if (!event || event->event_id == MPV_EVENT_NONE)
         {
 
@@ -1095,10 +1107,12 @@ void media_player_update(void)
         {
 
             const mpv_event_log_message* message = static_cast<const mpv_event_log_message*>(event->data);
+
             if (message && message->text && g_mpv_log_lines < kMpvLogLineCap)
             {
 
                 std::string text = message->text;
+
                 while (!text.empty() && (text.back() == '\n' || text.back() == '\r'))
                 {
 
@@ -1116,10 +1130,9 @@ void media_player_update(void)
         else if (event->event_id == MPV_EVENT_FILE_LOADED)
         {
 
-            // Reinforce the paused-on-load policy after mpv has attached the new file.
-            // This also covers playlist/file replacement paths that may reset per-file state.
             int pause_flag = 1;
             const int pause_result = mpv_set_property(g_mpv, "pause", MPV_FORMAT_FLAG, &pause_flag);
+
             if (pause_result < 0)
             {
                 app_log("media", "Could not enforce paused-on-load state: %s", mpv_error_string(pause_result));
@@ -1127,7 +1140,9 @@ void media_player_update(void)
             g_state.loaded = true;
             g_state.paused = true;
             g_force_next_render = true;
+
             app_log("media", "mpv event: FILE_LOADED (paused; press Play to start)");
+
             g_state.error[0] = '\0';
 
             g_hwdec_warned = false;
@@ -1141,6 +1156,7 @@ void media_player_update(void)
 
                 handle_property_change(static_cast<const mpv_event_property*>(event->data));
             }
+
             note_resync_reply();
         }
         else if (event->event_id == MPV_EVENT_PROPERTY_CHANGE)
@@ -1158,6 +1174,7 @@ void media_player_update(void)
 
                 set_mpv_error("Could not play the selected video", end_file->error);
             }
+
             app_log("media", "mpv event: END_FILE reason=%d error=%d",
                     end_file ? static_cast<int>(end_file->reason) : -1,
                     end_file ? end_file->error : 0);
@@ -1181,7 +1198,6 @@ void media_player_update(void)
                 g_telemetry_pixfmt, g_telemetry_hw_pixfmt, g_telemetry_bitrate_mbps,
                 g_telemetry_cache_secs, g_telemetry_vo_delayed, g_telemetry_mistimed);
 
-        // hwdec-current stays "n/a" until the decoder opens; "no" means software decoding.
         if (!g_hwdec_warned && std::strcmp(g_telemetry_hwdec, "no") == 0 && g_requested_hwdec != "no")
         {
 
@@ -1190,6 +1206,7 @@ void media_player_update(void)
                     g_requested_hwdec.c_str());
             g_hwdec_warned = true;
         }
+
         g_last_telemetry_log = now;
     }
 
@@ -1213,16 +1230,15 @@ void media_player_render(int width, int height)
 
     int render_width = width;
     int render_height = height;
+
     if (g_vr_preview_enabled && g_state.video_width > 0 && g_state.video_height > 0)
     {
 
-        // The desktop preview keeps the full source. In headset mode, however, the source FBO
-        // does not need to exceed the pixel dimensions that the two eye swapchains can display.
-        // Keep 2x the largest recommended eye dimension as a quality margin for projection sampling.
         double scale = 1.0;
         int eye_width = 0;
         int eye_height = 0;
         int vr_source_limit = 0;
+
         if (g_vr_preview_suppressed &&
             vr_session_get_recommended_eye_size(&eye_width, &eye_height))
         {
@@ -1236,7 +1252,6 @@ void media_player_render(int width, int height)
             }
         }
 
-        // Respect the driver's maximum texture size as a second, independent ceiling.
         GLint max_texture_size = 0;
         glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_texture_size);
         if (max_texture_size > 0)
@@ -1246,8 +1261,6 @@ void media_player_render(int width, int height)
                                              static_cast<double>(max_texture_size) / g_state.video_height));
         }
 
-        // Keep native dimensions untouched when no scaling is required. When scaling, use even
-        // dimensions for common 4:2:0 source formats and preserve the source aspect ratio.
         if (scale < 0.9999)
         {
 
@@ -1268,6 +1281,7 @@ void media_player_render(int width, int height)
             static int last_source_height = 0;
             static int last_target_width = 0;
             static int last_target_height = 0;
+
             if (last_source_width != g_state.video_width || last_source_height != g_state.video_height ||
                 last_target_width != render_width || last_target_height != render_height)
             {
@@ -1286,6 +1300,7 @@ void media_player_render(int width, int height)
                             g_state.video_width, g_state.video_height, max_texture_size,
                             render_width, render_height);
                 }
+
                 last_source_width = g_state.video_width;
                 last_source_height = g_state.video_height;
                 last_target_width = render_width;
@@ -1298,9 +1313,6 @@ void media_player_render(int width, int height)
     if (!create_render_target(render_width, render_height))
     {
 
-        // A native-resolution 8K target can fail because of GPU memory pressure even when the
-        // ordinary desktop-sized target fits. In that case, keep playback alive and fall back
-        // to the existing flat desktop renderer instead of leaving the preview with no texture.
         if (!g_vr_preview_enabled || (render_width == width && render_height == height))
         {
 
@@ -1310,8 +1322,10 @@ void media_player_render(int width, int height)
         app_log("vr", "Native-resolution preview target unavailable; disabling desktop preview and retrying at %dx%d",
                 width, height);
         media_player_set_vr_preview_enabled(false);
+
         render_width = width;
         render_height = height;
+
         if (!create_render_target(render_width, render_height))
         {
 
@@ -1321,7 +1335,6 @@ void media_player_render(int width, int height)
     if (g_video_texture != texture_before)
     {
 
-        // New (empty) target after a resize or preview-mode switch: it must be filled before shown.
         g_force_next_render = true;
     }
 
@@ -1329,8 +1342,6 @@ void media_player_render(int width, int height)
     if (g_render_on_update)
     {
 
-        // Render the source only when mpv has a new frame (or a redraw is required). The previous
-        // source frame remains available to the projection shader while the UI redraws/mouse moves.
         const auto gate_now = std::chrono::steady_clock::now();
         should_render = g_force_next_render ||
             g_last_render_time.time_since_epoch().count() == 0 ||
@@ -1363,6 +1374,7 @@ void media_player_render(int width, int height)
 
         GLint previous_framebuffer = 0;
         GLint previous_viewport[4] = {};
+
         glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previous_framebuffer);
         glGetIntegerv(GL_VIEWPORT, previous_viewport);
 
@@ -1370,6 +1382,7 @@ void media_player_render(int width, int height)
         glViewport(0, 0, render_width, render_height);
 
         mpv_opengl_fbo fbo = {};
+
         fbo.fbo = static_cast<int>(g_framebuffer);
         fbo.w = render_width;
         fbo.h = render_height;
@@ -1401,7 +1414,9 @@ void media_player_render(int width, int height)
                     render_ms, render_width, render_height);
         }
         const auto stats_now = std::chrono::steady_clock::now();
+        
         if (g_render_stats_start.time_since_epoch().count() == 0) g_render_stats_start = stats_now;
+        
         if (stats_now - g_render_stats_start >= std::chrono::seconds(5))
         {
 
@@ -1428,6 +1443,7 @@ void media_player_render(int width, int height)
     }
 
     g_state.video_texture = g_video_texture;
+    
     if (g_vr_preview_enabled && !g_vr_preview_suppressed)
     {
 
@@ -1442,9 +1458,9 @@ void media_player_render(int width, int height)
         else
         {
 
-            // Shader/FBO setup failure must not take down ordinary video playback.
             g_vr_preview_enabled = false;
             g_force_next_render = true;
+
             app_log("vr", "Desktop preview failed; returning to the normal flat video output");
         }
     }
@@ -1455,6 +1471,7 @@ unsigned int media_player_get_source_texture(int* width, int* height)
 
     if (width) *width = g_texture_width;
     if (height) *height = g_texture_height;
+
     return g_state.loaded ? g_video_texture : 0;
 }
 
@@ -1470,6 +1487,7 @@ void media_player_set_vr_preview_enabled(bool enabled)
     g_vr_preview_enabled = enabled;
     g_force_next_render = true;
     g_last_render_time = {};
+
     media_player_discard_analysis_readbacks();
     app_log("vr", "Desktop VR preview %s", enabled ? "on" : "off");
 }
@@ -1520,13 +1538,16 @@ bool media_player_get_analysis_frame(unsigned char* rgba, int width, int height)
 
     GLint previous_read = 0;
     GLint previous_draw = 0;
+
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous_read);
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previous_draw);
 
     g_gl.bind_framebuffer(GL_READ_FRAMEBUFFER, g_framebuffer);
     g_gl.bind_framebuffer(GL_DRAW_FRAMEBUFFER, g_analysis_framebuffer);
+
     const auto blit_start = std::chrono::steady_clock::now();
     const AnalysisRect source = analysis_source_rect();
+
     g_gl.blit_framebuffer(source.x0, source.y0, source.x1, source.y1,
                           0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_LINEAR);
     const double blit_ms = std::chrono::duration<double, std::milli>(
@@ -1553,7 +1574,9 @@ bool media_player_get_analysis_frame(unsigned char* rgba, int width, int height)
         app_log("media", "SLOW analysis glReadPixels %.2fms (%dx%d)", readback_ms, width, height);
     }
     const auto analysis_now = std::chrono::steady_clock::now();
+    
     if (g_analysis_stats_start.time_since_epoch().count() == 0) g_analysis_stats_start = analysis_now;
+    
     if (analysis_now - g_analysis_stats_start >= std::chrono::seconds(5))
     {
 
@@ -1568,6 +1591,7 @@ bool media_player_get_analysis_frame(unsigned char* rgba, int width, int height)
 
     g_gl.bind_framebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(previous_read));
     g_gl.bind_framebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(previous_draw));
+
     return true;
 }
 
@@ -1599,8 +1623,6 @@ bool media_player_queue_analysis_readback(int width, int height, const MediaAnal
         return false;
     }
 
-    // Reuse the oldest idle slot. If every slot is still in flight, skip this request:
-    // the caller will ask again later, and we never wait on the GPU.
     AnalysisPboSlot* slot = nullptr;
     for (AnalysisPboSlot& candidate : g_analysis_slots)
     {
@@ -1623,17 +1645,17 @@ bool media_player_queue_analysis_readback(int width, int height, const MediaAnal
 
     GLint previous_read = 0;
     GLint previous_draw = 0;
+
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous_read);
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previous_draw);
 
     g_gl.bind_framebuffer(GL_READ_FRAMEBUFFER, g_framebuffer);
     g_gl.bind_framebuffer(GL_DRAW_FRAMEBUFFER, g_analysis_framebuffer);
+
     const AnalysisRect source = analysis_source_rect();
     g_gl.blit_framebuffer(source.x0, source.y0, source.x1, source.y1,
                           0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_LINEAR);
 
-    // With a pack buffer bound, glReadPixels only queues the transfer and returns immediately;
-    // the last argument is a byte offset into the PBO, not a pointer.
     g_gl.bind_framebuffer(GL_READ_FRAMEBUFFER, g_analysis_framebuffer);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     g_gl.bind_buffer(GL_PIXEL_PACK_BUFFER, slot->pbo);
@@ -1650,6 +1672,7 @@ bool media_player_queue_analysis_readback(int width, int height, const MediaAnal
 
         g_async_readback_failed = true;
         app_log("media", "glFenceSync failed; falling back to synchronous analysis readback");
+
         return false;
     }
 
@@ -1683,7 +1706,6 @@ bool media_player_take_analysis_frame(unsigned char* rgba, size_t capacity, Medi
 
     log_async_stats_if_due();
 
-    // Non-blocking completion check: timeout 0 returns immediately.
     AnalysisPboSlot* completed[kAnalysisPboCount] = {};
     int completed_count = 0;
     for (AnalysisPboSlot& slot : g_analysis_slots)
@@ -1707,7 +1729,6 @@ bool media_player_take_analysis_frame(unsigned char* rgba, size_t capacity, Medi
             release_analysis_slot(slot);
             ++g_async_discarded;
         }
-        // GL_TIMEOUT_EXPIRED: still in flight, check again next frame.
     }
     if (completed_count == 0)
     {
@@ -1715,7 +1736,6 @@ bool media_player_take_analysis_frame(unsigned char* rgba, size_t capacity, Medi
         return false;
     }
 
-    // Latest-frame-wins: keep only the newest completed readback and drop anything older.
     AnalysisPboSlot* newest = completed[0];
     for (int i = 1; i < completed_count; ++i)
     {
@@ -1753,6 +1773,7 @@ bool media_player_take_analysis_frame(unsigned char* rgba, size_t capacity, Medi
         ? g_gl.map_buffer_range(GL_PIXEL_PACK_BUFFER, 0, static_cast<ptrdiff_t>(byte_count), GL_MAP_READ_BIT)
         : g_gl.map_buffer(GL_PIXEL_PACK_BUFFER, GL_READ_ONLY);
     bool copied = false;
+    
     if (mapped)
     {
 
@@ -1772,15 +1793,18 @@ bool media_player_take_analysis_frame(unsigned char* rgba, size_t capacity, Medi
 
         app_log("media", "glMapBuffer failed for analysis PBO; dropping frame");
         ++g_async_discarded;
+
         return false;
     }
 
     const double map_ms = std::chrono::duration<double, std::milli>(now - map_start).count();
+    
     ++g_async_harvested;
     g_async_map_total_ms += map_ms;
     g_async_map_max_ms = std::max(g_async_map_max_ms, map_ms);
     g_async_latency_total_ms += latency_ms;
     g_async_latency_max_ms = std::max(g_async_latency_max_ms, latency_ms);
+    
     if (map_ms >= 5.0)
     {
 
@@ -1792,6 +1816,7 @@ bool media_player_take_analysis_frame(unsigned char* rgba, size_t capacity, Medi
 
         *tag_out = tag;
     }
+
     return true;
 }
 
@@ -1813,6 +1838,7 @@ void media_player_report_swap(void)
 
         mpv_render_context_report_swap(g_render_context);
     }
+
     g_rendered_since_swap = false;
 }
 
@@ -1830,8 +1856,10 @@ bool media_player_open(const std::filesystem::path& path)
     const std::string path_string(reinterpret_cast<const char*>(path_utf8.data()), path_utf8.size());
     int pause_flag = 1;
     const int pause_result = mpv_set_property(g_mpv, "pause", MPV_FORMAT_FLAG, &pause_flag);
+    
     if (pause_result < 0)
     {
+
         app_log("media", "Could not pause player before load: %s", mpv_error_string(pause_result));
     }
 
@@ -1846,20 +1874,19 @@ bool media_player_open(const std::filesystem::path& path)
         return false;
     }
 
-    // A file change is always a paused starting point and an explicit playback decision.
-    // Reassert pause after loadfile as well as before it so a new item cannot autoplay.
     pause_flag = 1;
     const int pause_after_load_result = mpv_set_property(g_mpv, "pause", MPV_FORMAT_FLAG, &pause_flag);
+
     if (pause_after_load_result < 0)
     {
+
         app_log("media", "Could not reassert paused-on-load state: %s", mpv_error_string(pause_after_load_result));
     }
     ++g_control_revision;
 
-    // Readbacks queued from the previous video must never reach the analysis worker.
     media_player_discard_analysis_readbacks();
+    
     g_force_next_render = true;
-
     g_state.loaded = false;
     g_state.paused = true;
     g_state.position_seconds = 0.0;
@@ -1869,6 +1896,7 @@ bool media_player_open(const std::filesystem::path& path)
     g_state.fps = 0.0;
     g_state.video_codec[0] = '\0';
     g_state.error[0] = '\0';
+
     const std::wstring file_name = path.filename().wstring();
     const int name_length = WideCharToMultiByte(CP_UTF8, 0, file_name.c_str(),
         static_cast<int>(file_name.size()), nullptr, 0, nullptr, nullptr);
@@ -1880,7 +1908,9 @@ bool media_player_open(const std::filesystem::path& path)
                             utf8_name.data(), name_length, nullptr, nullptr);
         std::snprintf(g_state.file_name, sizeof(g_state.file_name), "%s", utf8_name.c_str());
     }
+
     publish_state_snapshot();
+
     return true;
 }
 
@@ -1906,20 +1936,22 @@ bool media_player_stop(void)
         return false;
     }
 
-    // Stop is an explicit user choice. It supersedes any pending VR-menu auto-resume.
     ++g_control_revision;
     int pause_flag = 1;
     mpv_set_property(g_mpv, "pause", MPV_FORMAT_FLAG, &pause_flag);
     const char* command[] = {"stop", nullptr};
     const int result = mpv_command(g_mpv, command);
+
     if (result < 0)
     {
+
         app_log("media", "mpv stop failed: %s", mpv_error_string(result));
         set_mpv_error("Could not stop playback", result);
         return false;
     }
 
     media_player_discard_analysis_readbacks();
+
     g_force_next_render = true;
     g_state.loaded = false;
     g_state.paused = true;
@@ -1931,8 +1963,10 @@ bool media_player_stop(void)
     g_state.video_texture = 0;
     g_state.video_codec[0] = '\0';
     g_state.file_name[0] = '\0';
+
     publish_state_snapshot();
     app_log("media", "Playback stopped by controller");
+
     return true;
 }
 
@@ -1951,12 +1985,12 @@ void media_player_seek(double seconds)
         return;
     }
 
-    // Frames captured before the seek no longer match the playback position.
     media_player_discard_analysis_readbacks();
     g_force_next_render = true;
 
     const std::string time = std::to_string(std::max(0.0, seconds));
     const char* command[] = {"seek", time.c_str(), "absolute+exact", nullptr};
+
     mpv_command_async(g_mpv, 0, command);
 }
 
@@ -1995,24 +2029,32 @@ std::vector<MediaAudioOutput> media_player_get_audio_outputs(void)
     const int rc = mpv_get_property(g_mpv, "audio-device-list", MPV_FORMAT_NODE, &result);
     if (rc >= 0 && result.format == MPV_FORMAT_NODE_ARRAY && result.u.list)
     {
+
         const mpv_node_list* entries = result.u.list;
+
         for (int i = 0; i < entries->num; ++i)
         {
+
             const mpv_node& entry = entries->values[i];
             if (entry.format != MPV_FORMAT_NODE_MAP || !entry.u.list) continue;
 
             MediaAudioOutput output;
             const mpv_node_list* fields = entry.u.list;
+
             for (int field = 0; field < fields->num; ++field)
             {
+
                 const char* key = fields->keys && fields->keys[field] ? fields->keys[field] : "";
                 const mpv_node& value = fields->values[field];
+
                 if (value.format != MPV_FORMAT_STRING || !value.u.string) continue;
                 if (std::strcmp(key, "name") == 0) output.name = value.u.string;
                 else if (std::strcmp(key, "description") == 0) output.description = value.u.string;
             }
+
             if (!output.name.empty())
             {
+
                 if (output.description.empty()) output.description = output.name;
                 outputs.push_back(std::move(output));
             }
@@ -2020,12 +2062,12 @@ std::vector<MediaAudioOutput> media_player_get_audio_outputs(void)
     }
     else if (rc < 0)
     {
+
         app_log("media", "Could not enumerate audio outputs: %s", mpv_error_string(rc));
     }
+
     mpv_free_node_contents(&result);
 
-    // mpv normally reports this pseudo-device. Keep it available as a fallback if a
-    // particular audio backend omits it from the enumerated list.
     const bool has_auto = std::any_of(outputs.begin(), outputs.end(),
         [](const MediaAudioOutput& output) { return output.name == "auto"; });
     if (!has_auto) outputs.insert(outputs.begin(), {"auto", "System default"});
@@ -2044,15 +2086,19 @@ std::string media_player_get_audio_output(void)
 
 bool media_player_set_audio_output(const std::string& device_name)
 {
+
     if (!g_mpv || device_name.empty()) return false;
     const int rc = mpv_set_property_string(g_mpv, "audio-device", device_name.c_str());
     if (rc < 0)
     {
+
         app_log("media", "Could not select audio output '%s': %s",
                 device_name.c_str(), mpv_error_string(rc));
         return false;
     }
+
     app_log("media", "Audio output selected: %s", device_name.c_str());
+
     return true;
 }
 
