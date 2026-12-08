@@ -2300,8 +2300,22 @@ namespace
             g_help_open_requested = false;
         }
 
-        ImGui::SetNextWindowSize(ImVec2(ui_scale_for_current_context(620.0f),
-                                        ui_scale_for_current_context(470.0f)), ImGuiCond_Appearing);
+        const ImGuiViewport* viewport = ImGui::GetMainViewport();
+        const ImVec2 available_size(
+            std::max(1.0f, viewport->WorkSize.x - ui_scale_for_current_context(40.0f)),
+            std::max(1.0f, viewport->WorkSize.y - ui_scale_for_current_context(40.0f)));
+        const ImVec2 minimum_size(
+            std::min(ui_scale_for_current_context(480.0f), available_size.x),
+            std::min(ui_scale_for_current_context(360.0f), available_size.y));
+        const ImVec2 guide_size(
+            std::min(ui_scale_for_current_context(720.0f), available_size.x),
+            std::min(ui_scale_for_current_context(600.0f), available_size.y));
+        const ImVec2 viewport_center(
+            viewport->WorkPos.x + viewport->WorkSize.x * 0.5f,
+            viewport->WorkPos.y + viewport->WorkSize.y * 0.5f);
+        ImGui::SetNextWindowPos(viewport_center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+        ImGui::SetNextWindowSizeConstraints(minimum_size, available_size);
+        ImGui::SetNextWindowSize(guide_size, ImGuiCond_Appearing);
         if (!ImGui::BeginPopupModal("Tri_Player Application Guide", &g_help_open,
                                 ImGuiWindowFlags_NoSavedSettings))
         {
@@ -2347,7 +2361,7 @@ namespace
                 ImGui::BulletText("Enable Bluetooth in Windows, power on the device, and keep it nearby.");
                 ImGui::BulletText("Open Devices, scan, select the device, and connect.");
                 ImGui::BulletText("Scan for PowerBlow and PowerShot one at a time; they share a scanner.");
-                ImGui::TextDisabled("Other devices are not guaranteed to be supported. Devices must be awake and in range; closing Devices does not disconnect them.");
+                ImGui::TextDisabled("Other devices may not work. Keep them awake and nearby; closing Devices won't disconnect them.");
                 ImGui::EndTabItem();
             }
 
