@@ -173,6 +173,8 @@ namespace
         GLint source = -1;
         GLint projection = -1;
         GLint stereo = -1;
+        GLint stereo_horizontal_offset = -1;
+        GLint stereo_swap_eyes = -1;
         GLint source_size = -1;
         GLint source_aspect = -1;
         GLint content_fov = -1;
@@ -274,6 +276,8 @@ namespace
     uniform sampler2D u_source;
     uniform int u_projection;
     uniform int u_stereo;
+    uniform float u_stereo_horizontal_offset;
+    uniform int u_stereo_swap_eyes;
     uniform vec2 u_source_size;
     uniform float u_source_aspect;
     uniform float u_content_fov;
@@ -608,11 +612,30 @@ namespace
         if (u_stereo == 1)
         {
 
-            float eye_min = float(eye) * 0.5;
+            int source_eye = u_stereo_swap_eyes != 0 ? 1 - eye : eye;
+            float eye_min = float(source_eye) * 0.5;
             float eye_max = eye_min + 0.5;
             uv.x = uv.x * 0.5 + eye_min;
+
+            // Positive correction moves the left-eye picture left and the right-eye
+            // picture right, reducing excessive crossed disparity in some SBS sources.
+            float eye_shift = clamp(u_stereo_horizontal_offset, -0.50, 0.50) * 0.5;
+            uv.x += eye == 0 ? eye_shift : -eye_shift;
+
             float half_texel = 0.5 / max(u_source_size.x, 1.0);
-            uv.x = clamp(uv.x, eye_min + half_texel, eye_max - half_texel);
+            if (uv.x < eye_min + half_texel || uv.x > eye_max - half_texel)
+            {
+
+                // The alignment shift moved this sample outside the selected eye.
+                // Do not clamp it to the border texel, which smears that pixel
+                // across the unused edge of the eye image.
+                valid = false;
+            }
+            else
+            {
+
+                uv.x = clamp(uv.x, eye_min + half_texel, eye_max - half_texel);
+            }
         }
         else if (u_stereo == 2)
         {
@@ -622,6 +645,15 @@ namespace
             uv.y = uv.y * 0.5 + eye_min;
             float half_texel = 0.5 / max(u_source_size.y, 1.0);
             uv.y = clamp(uv.y, eye_min + half_texel, eye_max - half_texel);
+        }
+
+        if (!valid)
+        {
+
+            // Shifted SBS regions outside the source eye are empty, not edge pixels.
+            frag_color = vec4(0.0, 0.0, 0.0,
+                            (u_xr_view != 0 && u_alpha_blend != 0) ? 0.0 : 1.0);
+            return;
         }
 
         vec4 video_pixel = texture(u_source, uv);
@@ -975,6 +1007,8 @@ namespace
         g_uniforms.source = g_gl.get_uniform_location(g_program, "u_source");
         g_uniforms.projection = g_gl.get_uniform_location(g_program, "u_projection");
         g_uniforms.stereo = g_gl.get_uniform_location(g_program, "u_stereo");
+        g_uniforms.stereo_horizontal_offset = g_gl.get_uniform_location(g_program, "u_stereo_horizontal_offset");
+        g_uniforms.stereo_swap_eyes = g_gl.get_uniform_location(g_program, "u_stereo_swap_eyes");
         g_uniforms.source_size = g_gl.get_uniform_location(g_program, "u_source_size");
         g_uniforms.source_aspect = g_gl.get_uniform_location(g_program, "u_source_aspect");
         g_uniforms.content_fov = g_gl.get_uniform_location(g_program, "u_content_fov");
@@ -1188,14 +1222,18 @@ namespace
         if (format.aspect == VrAspect::StandardHD) return 16.0f / 9.0f;
         if (format.aspect == VrAspect::Wide) return 21.0f / 9.0f;
 
-        float per_eye_width = static_cast<float>(width);
-        float per_eye_height = static_cast<float>(height);
+        if (width <= 0 || height <= 0) return 1.0f;
 
-        if (format.stereo == VrStereo::SideBySide) per_eye_width *= 0.5f;
-        else if (format.stereo == VrStereo::TopBottom) per_eye_height *= 0.5f;
+        const float frame_aspect = static_cast<float>(width) / static_cast<float>(height);
 
-        if (per_eye_height <= 0.0f) return 1.0f;
-        return per_eye_width / per_eye_height;
+        if (format.stereo == VrStereo::SideBySide)
+        {
+
+            return frame_aspect >= 3.0f ? frame_aspect * 0.5f : frame_aspect;
+        }
+        if (format.stereo == VrStereo::TopBottom) return frame_aspect * 2.0f;
+
+        return frame_aspect;
     }
 
     int projection_value(VrProjection projection)
@@ -1848,6 +1886,9 @@ unsigned int vr_preview_render(unsigned int source_texture,
     g_gl.uniform_1i(g_uniforms.source, 0);
     g_gl.uniform_1i(g_uniforms.projection, projection_value(format.projection));
     g_gl.uniform_1i(g_uniforms.stereo, stereo_value(format.stereo));
+    g_gl.uniform_1f(g_uniforms.stereo_horizontal_offset,
+                    static_cast<float>(format.stereo_horizontal_offset));
+    g_gl.uniform_1i(g_uniforms.stereo_swap_eyes, format.stereo_swap_eyes ? 1 : 0);
     g_gl.uniform_2f(g_uniforms.source_size, static_cast<float>(source_width), static_cast<float>(source_height));
     g_gl.uniform_1f(g_uniforms.source_aspect, source_aspect_for(format, source_width, source_height));
 
@@ -1986,6 +2027,9 @@ bool vr_preview_render_openxr_eye(unsigned int source_texture,
                     key_mask_ready ? 1.0f / static_cast<float>(g_key_mask_height) : 1.0f);
     g_gl.uniform_1i(g_uniforms.projection, projection_value(format.projection));
     g_gl.uniform_1i(g_uniforms.stereo, stereo_value(format.stereo));
+    g_gl.uniform_1f(g_uniforms.stereo_horizontal_offset,
+                    static_cast<float>(format.stereo_horizontal_offset));
+    g_gl.uniform_1i(g_uniforms.stereo_swap_eyes, format.stereo_swap_eyes ? 1 : 0);
     g_gl.uniform_2f(g_uniforms.source_size, static_cast<float>(source_width), static_cast<float>(source_height));
     g_gl.uniform_1f(g_uniforms.source_aspect, source_aspect_for(format, source_width, source_height));
 

@@ -19,7 +19,7 @@
  * VideoRegion is a normalized top-left-origin crop inside the source frame.
  * PixelRect is an integer top-left-origin rectangle with exclusive x1/y1 bounds.
  * VideoFormatSource and VideoFormatDetection report whether the result came from a
- * filename hint, a resolution heuristic, or the fallback default, plus a UI reason.
+ * filename hint, source metadata, frame geometry, or the fallback default, plus a UI reason.
  *
  * PURE FORMAT / ANALYSIS HELPERS
  * -----------------------------
@@ -27,12 +27,11 @@
  * video_format_projection_name(), stereo_name(), and aspect_name() provide UI labels.
  * video_format_describe() builds a human-readable description of the selected format.
  *
- * video_format_detect(file_name_utf8, width, height, default_mono)
- *   Detects explicit filename tokens first (projection, stereo packing, and known FOV
- *   hints). Only when no explicit format hint is present does it use weak dimensions-
- *   only heuristics for very wide side-by-side or tall top/bottom layouts. If neither
- *   source gives a clue, it returns the configured default plus a reason. The returned
- *   source field lets the UI distinguish a filename-derived choice from a guess.
+ * video_format_detect(file_name_utf8, width, height, default_mono, pixel_aspect_ratio, stereo_mode)
+ *   Detects explicit filename tokens first, then the stereo layout signaled by the video
+ *   decoder, then conservative frame-geometry heuristics. The pixel aspect ratio from
+ *   the decoder is retained for rendering. Projection is inferred only for common
+ *   equirectangular frame shapes; otherwise ordinary footage defaults to Perspective.
  *
  * video_format_analysis_region(format)
  *   Returns the normalized region to inspect for analysis: the left eye in a stereo
@@ -53,8 +52,9 @@
  * hints still take precedence. video_format_status() returns the last detection reason.
  *
  * video_format_on_file_opened(path) begins format handling for a new file;
- * video_format_update(video_loaded, width, height) applies the real video dimensions once
- * known and updates detection/status; video_format_redetect() reruns detection on demand.
+ * video_format_update(video_loaded, width, height, pixel_aspect_ratio, stereo_mode) applies
+ * decoder dimensions and metadata as they arrive and reruns detection when they change;
+ * video_format_redetect() reruns detection on demand.
  *
  * THREADING RULE
  * --------------
@@ -96,6 +96,9 @@ struct VideoFormat
     VrStereo stereo = VrStereo::Mono;
     VrAspect aspect = VrAspect::Auto;
     int fov_degrees = 0;
+    double pixel_aspect_ratio = 1.0;
+    double stereo_horizontal_offset = 0.0;
+    bool stereo_swap_eyes = false;
 };
 
 bool operator==(const VideoFormat& a, const VideoFormat& b);
@@ -121,6 +124,7 @@ enum class VideoFormatSource
 {
     Default = 0,
     FileName,
+    Metadata,
     Resolution,
 };
 
@@ -132,7 +136,9 @@ struct VideoFormatDetection
 };
 
 VideoFormatDetection video_format_detect(const std::string& file_name_utf8, int width, int height,
-                                          bool default_mono = false);
+                                          bool default_mono = false,
+                                          double pixel_aspect_ratio = 1.0,
+                                          const std::string& stereo_mode = {});
 VideoRegion video_format_analysis_region(const VideoFormat& format);
 PixelRect video_format_analysis_rect(const VideoFormat& format, int video_w, int video_h,
                                      int target_w, int target_h);
@@ -153,7 +159,9 @@ void video_format_set_default_mono(bool enabled);
 const std::string& video_format_status(void);
 
 void video_format_on_file_opened(const std::filesystem::path& path);
-void video_format_update(bool video_loaded, int width, int height);
+void video_format_update(bool video_loaded, int width, int height,
+                         double pixel_aspect_ratio = 1.0,
+                         const char* stereo_mode = nullptr);
 void video_format_redetect(void);
 
 #endif

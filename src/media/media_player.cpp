@@ -25,6 +25,7 @@
 #include <cstring>
 #include <string>
 #include <mutex>
+#include <limits>
 #include <utility>
 
 #ifdef TRI_PLAYER_HAS_LIBMPV
@@ -201,6 +202,8 @@ namespace
     bool g_force_next_render = true;
     bool g_rendered_since_swap = false;
     bool g_report_every_swap = true;
+    int g_subtitle_stereo_hint_applied = -1;
+    std::chrono::steady_clock::time_point g_subtitle_stereo_hint_retry_after = {};
     unsigned long long g_render_skip_count = 0;
     std::chrono::steady_clock::time_point g_last_render_time = {};
     constexpr std::chrono::milliseconds kRenderSafetyInterval(500);
@@ -257,6 +260,55 @@ namespace
 
         std::lock_guard<std::mutex> lock(g_state_snapshot_mutex);
         g_state_snapshot = g_state;
+    }
+
+    void sync_subtitle_stereo_hint(void)
+    {
+
+        if (!g_mpv || !g_state.loaded || g_state.video_width <= 0 || g_state.video_height <= 0)
+        {
+
+            return;
+        }
+
+        const VideoFormat format = video_format_get();
+        int desired_mode = 0;
+        const char* stereo_in = "mono";
+        if (format.stereo == VrStereo::SideBySide)
+        {
+
+            desired_mode = 1;
+            stereo_in = "sbs2l";
+        }
+        else if (format.stereo == VrStereo::TopBottom)
+        {
+
+            desired_mode = 2;
+            stereo_in = "ab2l";
+        }
+
+        if (desired_mode == g_subtitle_stereo_hint_applied) return;
+
+        const auto now = std::chrono::steady_clock::now();
+        if (now < g_subtitle_stereo_hint_retry_after) return;
+
+        const std::string filter =
+            std::string("@tri_player_subtitle_stereo:format:stereo-in=") + stereo_in;
+        const char* command[] = {"vf", "add", filter.c_str(), nullptr};
+        const int result = mpv_command(g_mpv, command);
+        if (result < 0)
+        {
+
+            app_log("media", "Could not set MPV subtitle stereo layout to %s: %s",
+                    stereo_in, mpv_error_string(result));
+            g_subtitle_stereo_hint_retry_after = now + std::chrono::seconds(1);
+            return;
+        }
+
+        g_subtitle_stereo_hint_applied = desired_mode;
+        g_subtitle_stereo_hint_retry_after = {};
+        g_force_next_render = true;
+        app_log("media", "MPV subtitle stereo layout set to %s", stereo_in);
     }
 
     std::string env_string(const char* name, const char* fallback)
@@ -404,7 +456,11 @@ namespace
     {
 
         const VideoFormat format = video_format_get();
-        const PixelRect pixels = video_format_analysis_rect(format, g_state.video_width, g_state.video_height,
+        const int analysis_width = g_state.video_display_width > 0
+            ? g_state.video_display_width : g_state.video_width;
+        const int analysis_height = g_state.video_display_height > 0
+            ? g_state.video_display_height : g_state.video_height;
+        const PixelRect pixels = video_format_analysis_rect(format, analysis_width, analysis_height,
                                                             g_texture_width, g_texture_height);
         AnalysisRect rect;
         rect.x0 = pixels.x0;
@@ -657,7 +713,13 @@ namespace
             {"mute", MPV_FORMAT_FLAG},
             {"video-params/w", MPV_FORMAT_INT64},
             {"video-params/h", MPV_FORMAT_INT64},
+            {"video-params/par", MPV_FORMAT_DOUBLE},
+            {"video-params/dw", MPV_FORMAT_INT64},
+            {"video-params/dh", MPV_FORMAT_INT64},
+            {"video-params/aspect", MPV_FORMAT_DOUBLE},
+            {"video-params/stereo-in", MPV_FORMAT_STRING},
             {"video-codec", MPV_FORMAT_STRING},
+            {"track-list", MPV_FORMAT_NODE},
         };
 
         g_resync_outstanding = 0;
@@ -701,6 +763,166 @@ namespace
         }
     }
 
+    const mpv_node* node_map_value(const mpv_node& node, const char* key)
+    {
+
+        if (node.format != MPV_FORMAT_NODE_MAP || !node.u.list || !key)
+        {
+
+            return nullptr;
+        }
+
+        const mpv_node_list* fields = node.u.list;
+        for (int i = 0; i < fields->num; ++i)
+        {
+
+            if (fields->keys && fields->keys[i] && std::strcmp(fields->keys[i], key) == 0)
+            {
+
+                return &fields->values[i];
+            }
+        }
+
+        return nullptr;
+    }
+
+    std::string node_string_value(const mpv_node& node, const char* key)
+    {
+
+        const mpv_node* value = node_map_value(node, key);
+        if (value && value->format == MPV_FORMAT_STRING && value->u.string)
+        {
+
+            return value->u.string;
+        }
+
+        return {};
+    }
+
+    int node_int_value(const mpv_node& node, const char* key, int fallback = 0)
+    {
+
+        const mpv_node* value = node_map_value(node, key);
+        if (!value) return fallback;
+        if (value->format == MPV_FORMAT_INT64)
+        {
+
+            return static_cast<int>(std::clamp<int64_t>(value->u.int64,
+                static_cast<int64_t>(std::numeric_limits<int>::min()),
+                static_cast<int64_t>(std::numeric_limits<int>::max())));
+        }
+        if (value->format == MPV_FORMAT_DOUBLE && std::isfinite(value->u.double_))
+        {
+
+            return static_cast<int>(value->u.double_);
+        }
+
+        return fallback;
+    }
+
+    bool node_flag_value(const mpv_node& node, const char* key)
+    {
+
+        const mpv_node* value = node_map_value(node, key);
+        if (!value) return false;
+        if (value->format == MPV_FORMAT_FLAG) return value->u.flag != 0;
+        if (value->format == MPV_FORMAT_INT64) return value->u.int64 != 0;
+        if (value->format == MPV_FORMAT_STRING && value->u.string)
+        {
+
+            return std::strcmp(value->u.string, "yes") == 0 ||
+                   std::strcmp(value->u.string, "true") == 0;
+        }
+
+        return false;
+    }
+
+    void update_track_list_cache(const mpv_node* tracks_node)
+    {
+
+        std::vector<MediaTrack> audio_tracks;
+        std::vector<MediaTrack> subtitle_tracks;
+
+        if (tracks_node && tracks_node->format == MPV_FORMAT_NODE_ARRAY && tracks_node->u.list)
+        {
+
+            const mpv_node_list* entries = tracks_node->u.list;
+            for (int i = 0; i < entries->num; ++i)
+            {
+
+                const mpv_node& entry = entries->values[i];
+                if (entry.format != MPV_FORMAT_NODE_MAP || !entry.u.list)
+                {
+
+                    continue;
+                }
+
+                const std::string type = node_string_value(entry, "type");
+                if (type != "audio" && type != "sub")
+                {
+
+                    continue;
+                }
+
+                MediaTrack track;
+                track.id = node_int_value(entry, "id", -1);
+                if (track.id < 0) continue;
+
+                track.language = node_string_value(entry, "lang");
+                track.title = node_string_value(entry, "title");
+                track.codec = node_string_value(entry, "codec");
+                track.codec_description = node_string_value(entry, "codec-desc");
+                track.channel_layout = node_string_value(entry, "demux-channels");
+                track.channel_count = node_int_value(entry, "demux-channel-count", 0);
+                track.sample_rate = node_int_value(entry, "demux-samplerate", 0);
+                track.selected = node_flag_value(entry, "selected");
+                track.default_track = node_flag_value(entry, "default");
+                track.forced = node_flag_value(entry, "forced");
+                track.hearing_impaired = node_flag_value(entry, "hearing-impaired");
+                track.external = node_flag_value(entry, "external");
+
+                if (type == "audio")
+                {
+
+                    audio_tracks.push_back(std::move(track));
+                }
+                else
+                {
+
+                    const int main_selection = node_int_value(entry, "main-selection", 0);
+                    if (main_selection == 0)
+                    {
+
+                        subtitle_tracks.push_back(std::move(track));
+                    }
+                }
+            }
+        }
+
+        g_state.audio_tracks = std::move(audio_tracks);
+        g_state.subtitle_tracks = std::move(subtitle_tracks);
+    }
+
+    void refresh_track_list_cache(void)
+    {
+
+        if (!g_mpv) return;
+
+        mpv_node result = {};
+        const int rc = mpv_get_property(g_mpv, "track-list", MPV_FORMAT_NODE, &result);
+        if (rc >= 0)
+        {
+
+            update_track_list_cache(&result);
+        }
+        else
+        {
+
+            app_log("media", "Could not read track list: %s", mpv_error_string(rc));
+        }
+        mpv_free_node_contents(&result);
+    }
+
     void handle_property_change(const mpv_event_property* prop)
     {
 
@@ -711,6 +933,17 @@ namespace
         }
 
         const char* name = prop->name;
+
+        if (std::strcmp(name, "track-list") == 0)
+        {
+
+            if (prop->format == MPV_FORMAT_NODE && prop->data)
+            {
+
+                update_track_list_cache(static_cast<const mpv_node*>(prop->data));
+            }
+            return;
+        }
 
         if (std::strcmp(name, "hwdec-current") == 0)
         {
@@ -816,6 +1049,10 @@ namespace
             else if (std::strcmp(name, "duration") == 0) g_state.duration_seconds = value;
             else if (std::strcmp(name, "volume") == 0) g_state.volume = value;
             else if (std::strcmp(name, "container-fps") == 0) g_state.fps = value;
+            else if (std::strcmp(name, "video-params/par") == 0 && std::isfinite(value) && value > 0.0)
+                g_state.video_pixel_aspect = std::clamp(value, 0.1, 10.0);
+            else if (std::strcmp(name, "video-params/aspect") == 0 && std::isfinite(value) && value > 0.0)
+                g_state.video_display_aspect = std::clamp(value, 0.1, 10.0);
         }
         else if (prop->format == MPV_FORMAT_FLAG)
         {
@@ -830,6 +1067,8 @@ namespace
             const int value = static_cast<int>(*static_cast<int64_t*>(prop->data));
             if (std::strcmp(name, "video-params/w") == 0) g_state.video_width = value;
             else if (std::strcmp(name, "video-params/h") == 0) g_state.video_height = value;
+            else if (std::strcmp(name, "video-params/dw") == 0) g_state.video_display_width = value;
+            else if (std::strcmp(name, "video-params/dh") == 0) g_state.video_display_height = value;
         }
         else if (prop->format == MPV_FORMAT_STRING)
         {
@@ -839,6 +1078,12 @@ namespace
 
                 std::snprintf(g_state.video_codec, sizeof(g_state.video_codec), "%s",
                             *static_cast<char**>(prop->data));
+            }
+            else if (std::strcmp(name, "video-params/stereo-in") == 0)
+            {
+
+                set_telemetry_string(g_state.video_stereo_mode,
+                                     sizeof(g_state.video_stereo_mode), prop);
             }
         }
     }
@@ -854,7 +1099,13 @@ namespace
         mpv_observe_property(g_mpv, 0, "mute", MPV_FORMAT_FLAG);
         mpv_observe_property(g_mpv, 0, "video-params/w", MPV_FORMAT_INT64);
         mpv_observe_property(g_mpv, 0, "video-params/h", MPV_FORMAT_INT64);
+        mpv_observe_property(g_mpv, 0, "video-params/par", MPV_FORMAT_DOUBLE);
+        mpv_observe_property(g_mpv, 0, "video-params/dw", MPV_FORMAT_INT64);
+        mpv_observe_property(g_mpv, 0, "video-params/dh", MPV_FORMAT_INT64);
+        mpv_observe_property(g_mpv, 0, "video-params/aspect", MPV_FORMAT_DOUBLE);
+        mpv_observe_property(g_mpv, 0, "video-params/stereo-in", MPV_FORMAT_STRING);
         mpv_observe_property(g_mpv, 0, "video-codec", MPV_FORMAT_STRING);
+        mpv_observe_property(g_mpv, 0, "track-list", MPV_FORMAT_NODE);
         mpv_observe_property(g_mpv, 0, "hwdec-current", MPV_FORMAT_STRING);
         mpv_observe_property(g_mpv, 0, "decoder-frame-drop-count", MPV_FORMAT_STRING);
         mpv_observe_property(g_mpv, 0, "frame-drop-count", MPV_FORMAT_STRING);
@@ -903,6 +1154,8 @@ bool media_player_initialize(void)
     }
 
     g_state = {};
+    g_subtitle_stereo_hint_applied = -1;
+    g_subtitle_stereo_hint_retry_after = {};
 
     if (!load_opengl_functions())
     {
@@ -951,7 +1204,15 @@ bool media_player_initialize(void)
                     rc >= 0 ? "ok" : mpv_error_string(rc));
         }
     }
-    app_log("media", "libmpv options: vo=libmpv hwdec=%s pause_on_load=yes keep-open=yes block_for_target_time=%d render_on_update=%d report_every_swap=%d",
+
+    const int language_result = mpv_set_option_string(g_mpv, "alang", "en");
+    if (language_result < 0)
+    {
+
+        app_log("media", "Could not set English audio preference: %s", mpv_error_string(language_result));
+    }
+
+    app_log("media", "libmpv options: vo=libmpv hwdec=%s alang=en pause_on_load=yes keep-open=yes block_for_target_time=%d render_on_update=%d report_every_swap=%d",
             hwdec_option.c_str(), g_block_for_target_time ? 1 : 0, g_render_on_update ? 1 : 0,
             g_report_every_swap ? 1 : 0);
     mpv_set_option_string(g_mpv, "keep-open", "yes");
@@ -1068,6 +1329,8 @@ void media_player_shutdown(void)
     }
 
     g_state = {};
+    g_subtitle_stereo_hint_applied = -1;
+    g_subtitle_stereo_hint_retry_after = {};
     g_vr_preview_enabled = false;
     g_vr_preview_suppressed = false;
     g_vr_preview_yaw = 0.0f;
@@ -1101,6 +1364,8 @@ void media_player_update(void)
         {
 
             g_mpv_log_lines = 0;
+            g_subtitle_stereo_hint_applied = -1;
+            g_subtitle_stereo_hint_retry_after = {};
             app_log("media", "mpv event: START_FILE");
         }
         else if (event->event_id == MPV_EVENT_LOG_MESSAGE && app_log_is_enabled())
@@ -1145,6 +1410,22 @@ void media_player_update(void)
 
             g_state.error[0] = '\0';
 
+            const int audio_select_result = mpv_set_property_string(g_mpv, "aid", "auto");
+            if (audio_select_result < 0)
+            {
+
+                app_log("media", "Could not apply automatic audio selection: %s",
+                        mpv_error_string(audio_select_result));
+            }
+            const int subtitle_select_result = mpv_set_property_string(g_mpv, "sid", "no");
+            if (subtitle_select_result < 0)
+            {
+
+                app_log("media", "Could not disable subtitles on load: %s",
+                        mpv_error_string(subtitle_select_result));
+            }
+            refresh_track_list_cache();
+
             g_hwdec_warned = false;
             request_property_resync();
         }
@@ -1183,6 +1464,7 @@ void media_player_update(void)
         }
     }
 
+    sync_subtitle_stereo_hint();
     publish_state_snapshot();
 
     const auto now = std::chrono::steady_clock::now();
@@ -1234,6 +1516,11 @@ void media_player_render(int width, int height)
     if (g_vr_preview_enabled && g_state.video_width > 0 && g_state.video_height > 0)
     {
 
+        const int source_width = g_state.video_display_width > 0
+            ? g_state.video_display_width : g_state.video_width;
+        const int source_height = g_state.video_display_height > 0
+            ? g_state.video_display_height : g_state.video_height;
+
         double scale = 1.0;
         int eye_width = 0;
         int eye_height = 0;
@@ -1244,7 +1531,7 @@ void media_player_render(int width, int height)
         {
 
             vr_source_limit = 2 * std::max(eye_width, eye_height);
-            const int source_longest = std::max(g_state.video_width, g_state.video_height);
+            const int source_longest = std::max(source_width, source_height);
             if (source_longest > vr_source_limit)
             {
 
@@ -1257,21 +1544,21 @@ void media_player_render(int width, int height)
         if (max_texture_size > 0)
         {
 
-            scale = std::min(scale, std::min(static_cast<double>(max_texture_size) / g_state.video_width,
-                                             static_cast<double>(max_texture_size) / g_state.video_height));
+            scale = std::min(scale, std::min(static_cast<double>(max_texture_size) / source_width,
+                                             static_cast<double>(max_texture_size) / source_height));
         }
 
         if (scale < 0.9999)
         {
 
-            render_width = std::max(2, static_cast<int>(std::lround(g_state.video_width * scale)) & ~1);
-            render_height = std::max(2, static_cast<int>(std::lround(g_state.video_height * scale)) & ~1);
+            render_width = std::max(2, static_cast<int>(std::lround(source_width * scale)) & ~1);
+            render_height = std::max(2, static_cast<int>(std::lround(source_height * scale)) & ~1);
         }
         else
         {
 
-            render_width = g_state.video_width;
-            render_height = g_state.video_height;
+            render_width = source_width;
+            render_height = source_height;
         }
 
         if (scale < 0.9999)
@@ -1282,27 +1569,27 @@ void media_player_render(int width, int height)
             static int last_target_width = 0;
             static int last_target_height = 0;
 
-            if (last_source_width != g_state.video_width || last_source_height != g_state.video_height ||
+            if (last_source_width != source_width || last_source_height != source_height ||
                 last_target_width != render_width || last_target_height != render_height)
             {
 
                 if (vr_source_limit > 0)
                 {
 
-                    app_log("vr", "OpenXR source target scaled %dx%d -> %dx%d (eye %dx%d, source limit %d px)",
-                            g_state.video_width, g_state.video_height, render_width, render_height,
+                    app_log("vr", "OpenXR display target scaled %dx%d -> %dx%d (eye %dx%d, source limit %d px)",
+                            source_width, source_height, render_width, render_height,
                             eye_width, eye_height, vr_source_limit);
                 }
                 else
                 {
 
-                    app_log("vr", "Source %dx%d exceeds GL_MAX_TEXTURE_SIZE=%d; target capped at %dx%d",
-                            g_state.video_width, g_state.video_height, max_texture_size,
+                    app_log("vr", "Display frame %dx%d exceeds GL_MAX_TEXTURE_SIZE=%d; target capped at %dx%d",
+                            source_width, source_height, max_texture_size,
                             render_width, render_height);
                 }
 
-                last_source_width = g_state.video_width;
-                last_source_height = g_state.video_height;
+                last_source_width = source_width;
+                last_source_height = source_height;
                 last_target_width = render_width;
                 last_target_height = render_height;
             }
@@ -1893,6 +2180,13 @@ bool media_player_open(const std::filesystem::path& path)
     g_state.duration_seconds = 0.0;
     g_state.video_width = 0;
     g_state.video_height = 0;
+    g_state.video_pixel_aspect = 1.0;
+    g_state.video_display_width = 0;
+    g_state.video_display_height = 0;
+    g_state.video_display_aspect = 0.0;
+    g_state.video_stereo_mode[0] = '\0';
+    g_state.audio_tracks.clear();
+    g_state.subtitle_tracks.clear();
     g_state.fps = 0.0;
     g_state.video_codec[0] = '\0';
     g_state.error[0] = '\0';
@@ -1959,6 +2253,13 @@ bool media_player_stop(void)
     g_state.duration_seconds = 0.0;
     g_state.video_width = 0;
     g_state.video_height = 0;
+    g_state.video_pixel_aspect = 1.0;
+    g_state.video_display_width = 0;
+    g_state.video_display_height = 0;
+    g_state.video_display_aspect = 0.0;
+    g_state.video_stereo_mode[0] = '\0';
+    g_state.audio_tracks.clear();
+    g_state.subtitle_tracks.clear();
     g_state.fps = 0.0;
     g_state.video_texture = 0;
     g_state.video_codec[0] = '\0';
@@ -2018,6 +2319,61 @@ void media_player_set_muted(bool muted)
 
     int value = muted ? 1 : 0;
     mpv_set_property(g_mpv, "mute", MPV_FORMAT_FLAG, &value);
+}
+
+bool media_player_set_audio_track(int track_id)
+{
+
+    if (!g_mpv || !g_state.loaded || track_id < 0 ||
+        std::none_of(g_state.audio_tracks.begin(), g_state.audio_tracks.end(),
+            [track_id](const MediaTrack& track) { return track.id == track_id; }))
+    {
+
+        return false;
+    }
+
+    const std::string id = std::to_string(track_id);
+    const int rc = mpv_set_property_string(g_mpv, "aid", id.c_str());
+    if (rc < 0)
+    {
+
+        app_log("media", "Could not select audio track %d: %s", track_id, mpv_error_string(rc));
+        return false;
+    }
+
+    refresh_track_list_cache();
+    publish_state_snapshot();
+    return true;
+}
+
+bool media_player_set_subtitle_track(int track_id)
+{
+
+    if (!g_mpv || !g_state.loaded)
+    {
+
+        return false;
+    }
+
+    if (track_id >= 0 && std::none_of(g_state.subtitle_tracks.begin(), g_state.subtitle_tracks.end(),
+            [track_id](const MediaTrack& track) { return track.id == track_id; }))
+    {
+
+        return false;
+    }
+
+    const std::string id = track_id < 0 ? "no" : std::to_string(track_id);
+    const int rc = mpv_set_property_string(g_mpv, "sid", id.c_str());
+    if (rc < 0)
+    {
+
+        app_log("media", "Could not select subtitle track '%s': %s", id.c_str(), mpv_error_string(rc));
+        return false;
+    }
+
+    refresh_track_list_cache();
+    publish_state_snapshot();
+    return true;
 }
 
 std::vector<MediaAudioOutput> media_player_get_audio_outputs(void)
@@ -2259,6 +2615,16 @@ std::string media_player_get_audio_output(void)
 }
 
 bool media_player_set_audio_output(const std::string&)
+{
+    return false;
+}
+
+bool media_player_set_audio_track(int)
+{
+    return false;
+}
+
+bool media_player_set_subtitle_track(int)
 {
     return false;
 }

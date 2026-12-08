@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cmath>
 #include <vector>
 
 namespace
@@ -131,13 +132,75 @@ namespace
         return fov == 180 || fov == 190 || fov == 200 || fov == 220 || fov == 360;
     }
 
+    bool parse_source_stereo(const std::string& raw_mode, VrStereo* stereo)
+    {
+
+        if (!stereo || raw_mode.empty()) return false;
+
+        std::string mode = raw_mode;
+        for (char& c : mode)
+        {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+
+        if (mode == "mono" || mode == "2d")
+        {
+            *stereo = VrStereo::Mono;
+            return true;
+        }
+        if (mode == "sbs2l" || mode == "sbs2r")
+        {
+            *stereo = VrStereo::SideBySide;
+            return true;
+        }
+        if (mode == "ab2l" || mode == "ab2r")
+        {
+            *stereo = VrStereo::TopBottom;
+            return true;
+        }
+        return false;
+    }
+
+    double normalized_pixel_aspect(double value)
+    {
+
+        return std::isfinite(value) && value > 0.0 ? std::clamp(value, 0.1, 10.0) : 1.0;
+    }
+
+    bool aspect_near(double value, double expected, double tolerance = 0.075)
+    {
+
+        return std::isfinite(value) && std::fabs(value - expected) <= tolerance;
+    }
+
+    VrProjection projection_for_eye_aspect(double eye_aspect, int* inferred_fov)
+    {
+
+        if (inferred_fov) *inferred_fov = 0;
+
+        if (aspect_near(eye_aspect, 2.0, 0.16))
+        {
+            if (inferred_fov) *inferred_fov = 360;
+            return VrProjection::Equirectangular;
+        }
+        if (aspect_near(eye_aspect, 1.0, 0.10))
+        {
+            if (inferred_fov) *inferred_fov = 180;
+            return VrProjection::Equirectangular;
+        }
+        return VrProjection::Perspective;
+    }
+
 }
 
 bool operator==(const VideoFormat& a, const VideoFormat& b)
 {
 
     return a.projection == b.projection && a.stereo == b.stereo && a.aspect == b.aspect &&
-           a.fov_degrees == b.fov_degrees;
+           a.fov_degrees == b.fov_degrees &&
+           std::fabs(a.pixel_aspect_ratio - b.pixel_aspect_ratio) < 0.0001 &&
+           std::fabs(a.stereo_horizontal_offset - b.stereo_horizontal_offset) < 0.0001 &&
+           a.stereo_swap_eyes == b.stereo_swap_eyes;
 }
 
 bool operator!=(const VideoFormat& a, const VideoFormat& b)
@@ -268,13 +331,13 @@ PixelRect video_format_analysis_rect(const VideoFormat& format, int video_w, int
 }
 
 VideoFormatDetection video_format_detect(const std::string& file_name_utf8, int width, int height,
-                                          bool default_mono)
+                                          bool default_mono, double pixel_aspect_ratio,
+                                          const std::string& stereo_mode)
 {
 
     VideoFormatDetection result;
-
-    result.format.projection = default_mono ? VrProjection::Perspective : VrProjection::Equirectangular;
-    result.format.stereo = default_mono ? VrStereo::Mono : VrStereo::SideBySide;
+    const double pixel_aspect = normalized_pixel_aspect(pixel_aspect_ratio);
+    result.format.pixel_aspect_ratio = pixel_aspect;
 
     const std::vector<std::string> tokens = tokenize(file_name_utf8);
 
@@ -357,117 +420,121 @@ VideoFormatDetection video_format_detect(const std::string& file_name_utf8, int 
         }
     }
 
-    std::string hints;
-    auto add_hint = [&hints](const char* text)
-    {
-        if (!hints.empty()) hints += ", ";
-        hints += text;
-    };
-
     const bool any_projection = fisheye || equirectangular || cubemap || fov != 0 || flat;
     const bool any_stereo = side_by_side || top_bottom || mono;
-    
-    if (any_projection || any_stereo)
+    const bool any_filename_hint = any_projection || any_stereo;
+
+    const double frame_aspect = width > 0 && height > 0
+        ? (static_cast<double>(width) * pixel_aspect) / static_cast<double>(height) : 0.0;
+
+    VrStereo metadata_stereo = VrStereo::Mono;
+    const bool has_stereo_metadata = parse_source_stereo(stereo_mode, &metadata_stereo);
+
+    VrStereo geometry_stereo = VrStereo::Mono;
+    bool geometry_has_layout = false;
+    if (width > 0 && height > 0)
+    {
+
+        if (frame_aspect >= 3.5)
+        {
+            geometry_stereo = VrStereo::SideBySide;
+            geometry_has_layout = true;
+        }
+        else if (frame_aspect >= 0.85 && frame_aspect <= 0.93)
+        {
+            geometry_stereo = VrStereo::TopBottom;
+            geometry_has_layout = true;
+        }
+    }
+
+    VrStereo selected_stereo = VrStereo::Mono;
+    if (side_by_side) selected_stereo = VrStereo::SideBySide;
+    else if (top_bottom) selected_stereo = VrStereo::TopBottom;
+    else if (mono || explicit_2d) selected_stereo = VrStereo::Mono;
+    else if (has_stereo_metadata) selected_stereo = metadata_stereo;
+    else if (geometry_has_layout) selected_stereo = geometry_stereo;
+    else if (!default_mono && width <= 0 && height <= 0) selected_stereo = VrStereo::SideBySide;
+
+    double eye_aspect = frame_aspect;
+    if (selected_stereo == VrStereo::SideBySide)
+    {
+
+        if (frame_aspect >= 3.0) eye_aspect *= 0.5;
+    }
+    else if (selected_stereo == VrStereo::TopBottom) eye_aspect *= 2.0;
+
+    int inferred_fov = 0;
+    const VrProjection geometry_projection =
+        projection_for_eye_aspect(eye_aspect, &inferred_fov);
+
+    if (any_filename_hint)
     {
 
         if (cubemap)
         {
-
             result.format.projection = VrProjection::Cubemap;
-            add_hint("cubemap");
         }
         else if (fisheye || fov == 190 || fov == 200 || fov == 220)
         {
-
             result.format.projection = VrProjection::Fisheye;
-            add_hint("fisheye");
         }
         else if (equirectangular || fov == 180 || fov == 360)
         {
-
             result.format.projection = VrProjection::Equirectangular;
-            add_hint("equirectangular");
         }
         else if (flat)
         {
-
             result.format.projection = VrProjection::Perspective;
-            add_hint("flat / rectangular");
         }
         else
         {
-
-            result.format.projection = default_mono ? VrProjection::Perspective : VrProjection::Equirectangular;
-            add_hint(default_mono ? "perspective default" : "equirectangular default");
+            result.format.projection = (width > 0 && height > 0)
+                ? geometry_projection
+                : (default_mono ? VrProjection::Perspective : VrProjection::Equirectangular);
         }
 
-        if (fov != 0)
-        {
-
-            result.format.fov_degrees = fov;
-            add_hint((std::to_string(fov) + "\xC2\xB0").c_str());
-        }
-
-        if (side_by_side)
-        {
-
-            result.format.stereo = VrStereo::SideBySide;
-            add_hint("side by side");
-        }
-        else if (top_bottom)
-        {
-
-            result.format.stereo = VrStereo::TopBottom;
-            add_hint("top/bottom");
-        }
-        else if (mono || explicit_2d)
-        {
-
-            result.format.stereo = VrStereo::Mono;
-            add_hint(mono ? "mono" : "2D mono");
-        }
-        else
-        {
-
-            result.format.stereo = default_mono ? VrStereo::Mono : VrStereo::SideBySide;
-            add_hint(default_mono ? "mono default" : "side by side default");
-        }
-
+        result.format.stereo = selected_stereo;
+        result.format.fov_degrees = fov != 0 ? fov : inferred_fov;
         result.source = VideoFormatSource::FileName;
-        result.reason = "From file name: " + (hints.empty() ? std::string("flat") : hints);
-
+        char frame_details[112] = {};
+        std::snprintf(frame_details, sizeof(frame_details),
+                      " (frame %dx%d, PAR %.3f, eye AR %.3f:1)",
+                      width, height, pixel_aspect, eye_aspect);
+        result.reason = "From file name: " + video_format_describe(result.format) + frame_details;
+        if (has_stereo_metadata && !any_stereo)
+        {
+            result.reason += "; stereo layout confirmed by video metadata";
+        }
         return result;
     }
 
-    if (!default_mono && width > 0 && height > 0)
+    if (has_stereo_metadata)
     {
 
-        const double ratio = static_cast<double>(width) / static_cast<double>(height);
-        char text[192];
-        if (ratio >= 3.5)
-        {
+        result.format.stereo = metadata_stereo;
+        result.format.projection = geometry_projection;
+        result.format.fov_degrees = inferred_fov;
+        result.source = VideoFormatSource::Metadata;
+        result.reason = "From video stereo metadata (" + stereo_mode + "): " +
+                        video_format_describe(result.format);
+        return result;
+    }
 
-            result.format.projection = VrProjection::Equirectangular;
-            result.format.stereo = VrStereo::SideBySide;
-            result.source = VideoFormatSource::Resolution;
-            std::snprintf(text, sizeof(text),
-                          "Guessed from frame size (%dx%d, very wide): side-by-side layout; projection defaults to equirectangular",
-                          width, height);
-            result.reason = text;
-            return result;
-        }
-        if (ratio >= 0.85 && ratio <= 0.93)
-        {
+    if (width > 0 && height > 0)
+    {
 
-            result.format.projection = VrProjection::Equirectangular;
-            result.format.stereo = VrStereo::TopBottom;
-            result.source = VideoFormatSource::Resolution;
-            std::snprintf(text, sizeof(text),
-                          "Guessed from frame size (%dx%d, tall): top/bottom layout; projection defaults to equirectangular",
-                          width, height);
-            result.reason = text;
-            return result;
-        }
+        result.format.stereo = selected_stereo;
+        result.format.projection = geometry_projection;
+        result.format.fov_degrees = inferred_fov;
+        result.source = VideoFormatSource::Resolution;
+
+        char text[224];
+        std::snprintf(text, sizeof(text),
+                      "Detected from frame data (%dx%d, %.3f:1, pixel aspect %.3f): %s",
+                      width, height, frame_aspect, pixel_aspect,
+                      video_format_describe(result.format).c_str());
+        result.reason = text;
+        return result;
     }
 
     result.source = VideoFormatSource::Default;
@@ -475,13 +542,13 @@ VideoFormatDetection video_format_detect(const std::string& file_name_utf8, int 
     {
         result.format.projection = VrProjection::Perspective;
         result.format.stereo = VrStereo::Mono;
-        result.reason = "No explicit format hint: Mono + Perspective assumed by preference";
+        result.reason = "No format metadata or frame dimensions: Mono + Perspective preference";
     }
     else
     {
         result.format.projection = VrProjection::Equirectangular;
         result.format.stereo = VrStereo::SideBySide;
-        result.reason = "No explicit format hint: Side-by-Side + Equirectangular assumed by default";
+        result.reason = "No format metadata or frame dimensions: Side-by-Side + Equirectangular fallback";
     }
     return result;
 }
@@ -497,7 +564,8 @@ namespace
     std::string g_file_name;
     int g_width = 0;
     int g_height = 0;
-    bool g_size_applied = false;
+    double g_pixel_aspect_ratio = 1.0;
+    std::string g_stereo_mode;
     bool g_touched = false;
 
     void apply(const VideoFormat& format, const std::string& status, const char* why)
@@ -516,7 +584,8 @@ namespace
     void run_detection(const char* why)
     {
 
-        const VideoFormatDetection detection = video_format_detect(g_file_name, g_width, g_height, g_default_mono);
+        const VideoFormatDetection detection = video_format_detect(
+            g_file_name, g_width, g_height, g_default_mono, g_pixel_aspect_ratio, g_stereo_mode);
         apply(detection.format, detection.reason, why);
     }
 
@@ -637,7 +706,8 @@ void video_format_on_file_opened(const std::filesystem::path& path)
     g_file_name.assign(reinterpret_cast<const char*>(name.data()), name.size());
     g_width = 0;
     g_height = 0;
-    g_size_applied = false;
+    g_pixel_aspect_ratio = 1.0;
+    g_stereo_mode.clear();
     g_touched = false;
 
     if (!g_vr_mode)
@@ -657,7 +727,8 @@ void video_format_on_file_opened(const std::filesystem::path& path)
     }
 }
 
-void video_format_update(bool video_loaded, int width, int height)
+void video_format_update(bool video_loaded, int width, int height,
+                         double pixel_aspect_ratio, const char* stereo_mode)
 {
 
     if (!video_loaded || width <= 0 || height <= 0)
@@ -666,21 +737,26 @@ void video_format_update(bool video_loaded, int width, int height)
         return;
     }
 
-    g_width = width;
-    g_height = height;
+    const double normalized_aspect = normalized_pixel_aspect(pixel_aspect_ratio);
+    const std::string normalized_stereo = stereo_mode ? stereo_mode : "";
+    const bool changed = width != g_width || height != g_height ||
+        std::fabs(normalized_aspect - g_pixel_aspect_ratio) >= 0.0001 ||
+        normalized_stereo != g_stereo_mode;
 
-    if (g_size_applied)
+    if (!changed)
     {
-
         return;
     }
 
-    g_size_applied = true;
+    g_width = width;
+    g_height = height;
+    g_pixel_aspect_ratio = normalized_aspect;
+    g_stereo_mode = normalized_stereo;
 
     if (g_vr_mode && g_auto_detect && !g_touched)
     {
 
-        run_detection("frame size");
+        run_detection("video dimensions / metadata");
     }
 }
 

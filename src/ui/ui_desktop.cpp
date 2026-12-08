@@ -375,6 +375,102 @@ namespace
         return output.description.empty() ? output.name : output.description;
     }
 
+    std::string media_track_language_name(const std::string& language)
+    {
+
+        std::string code = language;
+        std::transform(code.begin(), code.end(), code.begin(), [](unsigned char ch) {
+            return static_cast<char>(std::tolower(ch));
+        });
+        const size_t separator = code.find_first_of("-_");
+        if (separator != std::string::npos) code.resize(separator);
+
+        if (code == "en" || code == "eng") return "English";
+        if (code == "ja" || code == "jpn") return "Japanese";
+        if (code == "es" || code == "spa") return "Spanish";
+        if (code == "fr" || code == "fra" || code == "fre") return "French";
+        if (code == "de" || code == "deu" || code == "ger") return "German";
+        if (code == "it" || code == "ita") return "Italian";
+        if (code == "zh" || code == "zho" || code == "chi") return "Chinese";
+        if (code == "ko" || code == "kor") return "Korean";
+        if (code == "ru" || code == "rus") return "Russian";
+        if (code == "pt" || code == "por") return "Portuguese";
+        if (code == "nl" || code == "nld" || code == "dut") return "Dutch";
+        if (code == "hu" || code == "hun") return "Hungarian";
+        if (code == "pl" || code == "pol") return "Polish";
+        if (code == "sv" || code == "swe") return "Swedish";
+        if (code == "da" || code == "dan") return "Danish";
+        if (code == "no" || code == "nor") return "Norwegian";
+        if (code == "fi" || code == "fin") return "Finnish";
+        if (code == "cs" || code == "ces" || code == "cze") return "Czech";
+        if (code == "el" || code == "ell" || code == "gre") return "Greek";
+        if (code == "ar" || code == "ara") return "Arabic";
+        if (code == "tr" || code == "tur") return "Turkish";
+        if (code == "he" || code == "heb") return "Hebrew";
+        if (code == "uk" || code == "ukr") return "Ukrainian";
+        if (code.empty() || code == "und") return "Unknown language";
+        return language;
+    }
+
+    std::string media_track_sample_rate_label(int sample_rate)
+    {
+
+        if (sample_rate <= 0) return {};
+        char label[32] = {};
+        if (sample_rate % 1000 == 0)
+        {
+
+            std::snprintf(label, sizeof(label), "%d kHz", sample_rate / 1000);
+        }
+        else
+        {
+
+            std::snprintf(label, sizeof(label), "%.1f kHz", static_cast<double>(sample_rate) / 1000.0);
+        }
+        return label;
+    }
+
+    std::string audio_track_display_name(const MediaTrack& track)
+    {
+
+        std::string label = media_track_language_name(track.language);
+        if (!track.title.empty()) label += " — " + track.title;
+
+        const std::string codec = !track.codec_description.empty()
+            ? track.codec_description : track.codec;
+        if (!codec.empty()) label += " · " + codec;
+        if (!track.channel_layout.empty())
+        {
+
+            label += " · " + track.channel_layout;
+        }
+        else if (track.channel_count > 0)
+        {
+
+            label += " · " + std::to_string(track.channel_count) + " ch";
+        }
+
+        const std::string sample_rate = media_track_sample_rate_label(track.sample_rate);
+        if (!sample_rate.empty()) label += " · " + sample_rate;
+        if (track.default_track) label += " · Default";
+        return label;
+    }
+
+    std::string subtitle_track_display_name(const MediaTrack& track)
+    {
+
+        std::string label = media_track_language_name(track.language);
+        if (!track.title.empty()) label += " — " + track.title;
+        const std::string codec = !track.codec_description.empty()
+            ? track.codec_description : track.codec;
+        if (!codec.empty()) label += " · " + codec;
+        if (track.forced) label += " · Forced";
+        if (track.hearing_impaired) label += " · SDH/CC";
+        if (track.external) label += " · External";
+        if (track.default_track) label += " · Default";
+        return label;
+    }
+
     float ui_scale_for_current_context(float value)
     {
 
@@ -2625,9 +2721,89 @@ namespace
             ImGui::TextDisabled("Headset output is controlled by the desktop top-right VR Mode button.");
         }
         
-        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + (embedded_vr_panel ? 1100.0f : 360.0f));
-        ImGui::TextDisabled("%s", video_format_status().c_str());
-        ImGui::PopTextWrapPos();
+        ImGui::TextUnformatted("Audio language and subtitles");
+        ImGui::Separator();
+        const float track_combo_width = ui_scale_for_current_context(embedded_vr_panel ? 520.0f : 390.0f);
+
+        const MediaTrack* selected_audio_track = nullptr;
+        for (const MediaTrack& track : audio_state.audio_tracks)
+        {
+
+            if (track.selected)
+            {
+
+                selected_audio_track = &track;
+                break;
+            }
+        }
+        const std::string selected_audio_track_label = selected_audio_track
+            ? audio_track_display_name(*selected_audio_track)
+            : (audio_state.loaded ? "No audio track selected" : "Open a video to view audio tracks");
+
+        ImGui::SetNextItemWidth(track_combo_width);
+        ImGui::BeginDisabled(!audio_state.loaded || audio_state.audio_tracks.empty());
+        if (ImGui::BeginCombo("Audio language / track", selected_audio_track_label.c_str()))
+        {
+
+            for (const MediaTrack& track : audio_state.audio_tracks)
+            {
+
+                const std::string label = audio_track_display_name(track);
+                const std::string item_id = label + "##AudioTrack_" + std::to_string(track.id);
+                if (ImGui::Selectable(item_id.c_str(), track.selected))
+                {
+
+                    media_player_set_audio_track(track.id);
+                }
+                if (track.selected) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::EndDisabled();
+
+        const MediaTrack* selected_subtitle_track = nullptr;
+        for (const MediaTrack& track : audio_state.subtitle_tracks)
+        {
+
+            if (track.selected)
+            {
+
+                selected_subtitle_track = &track;
+                break;
+            }
+        }
+        const std::string selected_subtitle_label = selected_subtitle_track
+            ? subtitle_track_display_name(*selected_subtitle_track) : "Off";
+
+        ImGui::SetNextItemWidth(track_combo_width);
+        ImGui::BeginDisabled(!audio_state.loaded || audio_state.subtitle_tracks.empty());
+        if (ImGui::BeginCombo("Subtitles", selected_subtitle_label.c_str()))
+        {
+
+            if (ImGui::Selectable("Off##SubtitleTrack_Off", selected_subtitle_track == nullptr))
+            {
+
+                media_player_set_subtitle_track(-1);
+            }
+            if (!selected_subtitle_track) ImGui::SetItemDefaultFocus();
+
+            for (const MediaTrack& track : audio_state.subtitle_tracks)
+            {
+
+                const std::string label = subtitle_track_display_name(track);
+                const std::string item_id = label + "##SubtitleTrack_" + std::to_string(track.id);
+                if (ImGui::Selectable(item_id.c_str(), track.selected))
+                {
+
+                    media_player_set_subtitle_track(track.id);
+                }
+                if (track.selected) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::EndDisabled();
+
+        ImGui::TextDisabled("English audio is preferred automatically when available. Subtitles start Off for each video.");
         ImGui::Spacing();
         ImGui::Separator();
         ImGui::Spacing();
@@ -2682,6 +2858,27 @@ namespace
             }
 
             ImGui::EndCombo();
+        }
+
+        if (format.stereo == VrStereo::SideBySide)
+        {
+
+            int alignment_percent = static_cast<int>(std::lround(format.stereo_horizontal_offset * 100.0));
+            ImGui::SetNextItemWidth(combo_width);
+            if (ImGui::SliderInt("SBS horizontal alignment", &alignment_percent,
+                                 -50, 50, "%+d%%"))
+            {
+
+                format.stereo_horizontal_offset = static_cast<double>(alignment_percent) / 100.0;
+                changed = true;
+            }
+            ImGui::TextDisabled("Positive moves the left-eye picture left and the right-eye picture right.");
+            if (ImGui::Checkbox("Swap SBS eyes", &format.stereo_swap_eyes))
+            {
+
+                changed = true;
+            }
+            ImGui::TextDisabled("Try this if 3D depth looks reversed or difficult to fuse.");
         }
 
         static const VrAspect aspects[] = {VrAspect::Auto, VrAspect::StandardHD, VrAspect::Wide};
@@ -3755,7 +3952,8 @@ void ui_desktop_render(GLFWwindow* window)
     const int framebuffer_width = static_cast<int>(width * io.DisplayFramebufferScale.x);
     const int framebuffer_height = static_cast<int>(height * io.DisplayFramebufferScale.y);
 
-    video_format_update(player_state.loaded, player_state.video_width, player_state.video_height);
+    video_format_update(player_state.loaded, player_state.video_width, player_state.video_height,
+                        player_state.video_pixel_aspect, player_state.video_stereo_mode);
     
     if (!video_format_vr_mode() && media_player_vr_preview_enabled())
     {
@@ -4435,7 +4633,7 @@ static void draw_vr_docked_overlay(float width, float height, float bar_y)
     ImGui::TextDisabled(in_settings ? "Video format and projection" :
                          (in_browser ? "Hold trigger on header and point to place; thumbsticks move closer/farther" :
                                        "Browse and open a video"));
-    ImGui::SameLine(ImGui::GetWindowWidth() - 310.0f); // reserve a clear right margin for Back/Close
+    ImGui::SameLine(ImGui::GetWindowWidth() - 310.0f);
     
     if (in_settings || in_browser)
     {

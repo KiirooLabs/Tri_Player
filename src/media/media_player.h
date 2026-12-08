@@ -88,6 +88,23 @@
 #include <string>
 #include <vector>
 
+struct MediaTrack
+{
+    int id = -1;
+    std::string language;
+    std::string title;
+    std::string codec;
+    std::string codec_description;
+    std::string channel_layout;
+    int channel_count = 0;
+    int sample_rate = 0;
+    bool selected = false;
+    bool default_track = false;
+    bool forced = false;
+    bool hearing_impaired = false;
+    bool external = false;
+};
+
 struct MediaPlayerState
 {
     bool available = false;
@@ -100,8 +117,16 @@ struct MediaPlayerState
     double fps = 0.0;
     int video_width = 0;
     int video_height = 0;
+    double video_pixel_aspect = 1.0;
+    // MPV's display geometry after applying the source aspect metadata.
+    int video_display_width = 0;
+    int video_display_height = 0;
+    double video_display_aspect = 0.0;
+    char video_stereo_mode[32] = {};
     unsigned int video_texture = 0;
     char video_codec[64] = {};
+    std::vector<MediaTrack> audio_tracks;
+    std::vector<MediaTrack> subtitle_tracks;
     char file_name[260] = {};
     char error[256] = {};
 };
@@ -151,6 +176,8 @@ void media_player_set_muted(bool muted);
 std::vector<MediaAudioOutput> media_player_get_audio_outputs(void);
 std::string media_player_get_audio_output(void);
 bool media_player_set_audio_output(const std::string& device_name);
+bool media_player_set_audio_track(int track_id);
+bool media_player_set_subtitle_track(int track_id);
 
 const MediaPlayerState& media_player_get_state(void);
 MediaPlayerState media_player_get_state_snapshot(void);
