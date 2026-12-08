@@ -3915,6 +3915,7 @@ void ui_desktop_render(GLFWwindow* window)
     }
 
     const bool video_hovered =
+        !io.WantCaptureMouse &&
         !ImGui::IsWindowHovered(ImGuiHoveredFlags_AnyWindow) &&
         !ImGui::IsAnyItemHovered();
 
