@@ -6,8 +6,10 @@
  * battery/status reporting.
  *
  * Notes:
- * - Keep the different control modes coordinated so their motor commands do
- *   not overwrite one another unexpectedly.
+ * - Local video analysis uses the Browser position-to-intensity curve while
+ *   retaining the analyzer's independent left/right motor selection.
+ * - Browser live input owns the device while active; stale video-analysis
+ *   updates must not replace its output or release it.
  * - Device I/O and notification handling are managed by the engine.
  */
 #include "devices/powershot/powershot_engine.h"
@@ -101,6 +103,19 @@ static void poll_battery(ULONGLONG now)
 
 static int map_motor_level(int level);
 
+static int browser_curve_motor_level(int position)
+{
+
+    if (position < 0) position = 0;
+    if (position > 100) position = 100;
+    if (position >= 80 || g_max_intensity <= 0) return 0;
+
+    int intensity = ((80 - position) * 100) / 80;
+    if (intensity > g_max_intensity) intensity = g_max_intensity;
+
+    return map_motor_level(intensity);
+}
+
 static int keon_limited_level(int position)
 {
 
@@ -183,16 +198,8 @@ static DWORD WINAPI worker(void *unused)
             if (g_browser_mode)
             {
 
-                int intensity = (80 - g_browser_position) * 100 / 80;
-                if (g_browser_position >= 80 || intensity <= 0 || g_max_intensity <= 0)
-                    g_motor1 = g_motor2 = 0;
-                else
-                {
-
-                    if (intensity > g_max_intensity) intensity = g_max_intensity;
-                    int level = map_motor_level(intensity);
-                    g_motor1 = g_motor2 = level;
-                }
+                const int level = browser_curve_motor_level(g_browser_position);
+                g_motor1 = g_motor2 = level;
             }
             else if (g_script_mode) update_script_motors(now);
 
@@ -481,7 +488,7 @@ static int map_motor_level(int level)
 static void update_video_motor_levels(void)
 {
 
-    const int level = keon_limited_level(g_keon_position);
+    const int level = browser_curve_motor_level(g_keon_position);
 
     g_motor1 = g_video_motor1_enabled ? level : 0;
     g_motor2 = g_video_motor2_enabled ? level : 0;
@@ -522,8 +529,14 @@ void powershot_set_video_motors(int motor1_enabled, int motor2_enabled)
 
     EnterCriticalSection(&g_cs);
 
+    if (g_browser_mode)
+    {
+
+        LeaveCriticalSection(&g_cs);
+        return;
+    }
+
     g_script_mode = 0;
-    g_browser_mode = 0;
     g_video_mode = 1;
     g_video_motor1_enabled = motor1_enabled != 0;
     g_video_motor2_enabled = motor2_enabled != 0;
@@ -585,9 +598,8 @@ void powershot_set_browser_keon(int position, int active)
 
         g_script_mode = 0; g_video_mode = 0;
         g_video_motor1_enabled = g_video_motor2_enabled = 0;
-        int intensity = (80 - position) * 100 / 80;
-        if (position >= 80 || intensity <= 0 || g_max_intensity <= 0) g_motor1 = g_motor2 = 0;
-        else { if (intensity > g_max_intensity) intensity = g_max_intensity; int level = map_motor_level(intensity); g_motor1 = g_motor2 = level; }
+        const int level = browser_curve_motor_level(position);
+        g_motor1 = g_motor2 = level;
     }
     else if (!g_script_mode && !g_video_mode) g_motor1 = g_motor2 = 0;
 
@@ -606,9 +618,8 @@ void powershot_set_max_intensity(int intensity)
     if (g_browser_mode)
     {
 
-        int level = (80 - g_browser_position) * 100 / 80;
-        if (g_browser_position >= 80 || level <= 0 || g_max_intensity <= 0) g_motor1 = g_motor2 = 0;
-        else { if (level > g_max_intensity) level = g_max_intensity; level = map_motor_level(level); g_motor1 = g_motor2 = level; }
+        const int level = browser_curve_motor_level(g_browser_position);
+        g_motor1 = g_motor2 = level;
     }
     else if (g_script_mode)
     {

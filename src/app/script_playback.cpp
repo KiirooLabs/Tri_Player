@@ -9,8 +9,8 @@
  * Notes:
  * - Playback and image-analysis work runs on worker threads; keep OpenGL
  *   readback and render-context operations on their owning thread.
- * - Live Buttplug input has priority over media-clock output and is never
- *   overwritten by this worker while it owns control.
+ * - Live Buttplug input has priority over media-clock and PowerShot analysis
+ *   output; video analysis is suspended while live input owns the device.
  * - PowerBlow follows funscript positions only while local media is actively
  *   playing and is released when playback is paused or stopped.
  */
@@ -732,7 +732,7 @@ void script_playback_update_analysis(void)
         s_powershot_was_connected = powershot_connected;
     }
 
-    if (!media.loaded || media.paused)
+    if (!media.loaded || media.paused || script_playback_live_input_active())
     {
 
         request_analysis_off();
