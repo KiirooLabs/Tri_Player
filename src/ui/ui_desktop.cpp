@@ -3817,7 +3817,7 @@ void ui_desktop_render(GLFWwindow* window)
             ? "HEADSET OUTPUT ACTIVE\nDesktop video mirror paused"
             : (player_state.error[0] != '\0'
                 ? player_state.error
-                : (player_state.available ? "DROP A VIDEO HERE" : "VIDEO BACKEND NOT ENABLED"));
+                : (player_state.available ? "NO VIDEO LOADED" : "VIDEO BACKEND NOT ENABLED"));
         const ImVec2 text_size = ImGui::CalcTextSize(message);
         const ImVec2 text_pos(
             viewport_min.x + (width - text_size.x) * 0.5f,
