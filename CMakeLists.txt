@@ -141,6 +141,7 @@ add_executable(Tri_Player
     src/devices/powershot/powershot_engine.c
 )
 if(WIN32)
+    set_target_properties(Tri_Player PROPERTIES WIN32_EXECUTABLE TRUE)
     target_sources(Tri_Player PRIVATE src/ui/desktop_icon.rc)
 endif()
 target_include_directories(Tri_Player PRIVATE src)
