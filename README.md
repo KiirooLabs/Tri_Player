@@ -1,3 +1,6 @@
+
+[![Watch the Tri_Player Beta Trailer](docs/images/Tri_Player_Trailer.jpg)](https://youtu.be/1x-h-0DUp2Q)
+
 # Tri_Player
 
 A Windows desktop media player with optional OpenXR (SteamVR) headset output, an embedded web Browser panel, and BLE control of Kiiroo devices (Keon 2, PowerBlow R1, PowerShot). It plays funscript-scripted video, can derive PowerShot output from the video itself, and accepts live position input from a local Buttplug client.
@@ -154,6 +157,9 @@ Copyright (C) 2026 Tri_Player contributors.
 Tri_Player application code is licensed under the **GNU General Public License version 3 only (GPL-3.0-only)**. You may redistribute and modify the covered code under the terms of that license. The complete license text is in [LICENSE](LICENSE). This project is provided without warranty; see the license for the full warranty disclaimer and terms.
 
 Third-party components are subject to their own licenses and notices, summarized in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Their applicable license texts and copyright notices must be preserved.
+
+Tri_Player is an independent Windows media player and VR companion for Kiiroo-compatible devices, maintained by KiirooLabs.
+This project is separate from the Nintendo Switch homebrew application TriPlayer by tallbl0nde. The two projects are independently developed and are not affiliated with one another.
 
 ### libmpv package and bundled dependencies
 

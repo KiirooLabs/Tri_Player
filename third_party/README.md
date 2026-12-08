@@ -11,6 +11,8 @@ third_party/
   mpv/     Windows libmpv package (mpv.lib + mpv-2.dll); see mpv/README.md
 ```
 
+git clone --branch v1.91.9b --depth 1 https://github.com/ocornut/imgui.git .
+
 GLFW 3.4, IXWebSocket v12.1.0 and nlohmann/json 3.12.0 are fetched by CMake. On
 Windows, the Khronos OpenXR SDK (release-1.1.65) and the Valve OpenVR SDK
 (v2.15.6, used only by the `Tri_Player_SteamVR_Keyboard` helper) are also

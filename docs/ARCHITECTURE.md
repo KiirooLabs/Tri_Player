@@ -159,7 +159,7 @@ When diagnostic logging is enabled, OpenXR frame timing is reported every five s
 The project is Windows-oriented; the application targets and device engines use Win32/WinRT APIs. The desktop target also requires GLFW, OpenGL, Threads, Dear ImGui, IXWebSocket, and nlohmann/json, plus the OpenXR loader and OpenVR client library on Windows.
 
 ```powershell
-cmake -S . -B build
+cmake -S . -B build -DTRI_PLAYER_ENABLE_LIBMPV=ON
 cmake --build build --config Release --target Tri_Player
 ```
 
