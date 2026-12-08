@@ -9,7 +9,10 @@
  * Notes:
  * - Playback and image-analysis work runs on worker threads; keep OpenGL
  *   readback and render-context operations on their owning thread.
- * - Live Buttplug input can take control away from script playback.
+ * - Live Buttplug input has priority over media-clock output and is never
+ *   overwritten by this worker while it owns control.
+ * - PowerBlow follows funscript positions only while local media is actively
+ *   playing and is released when playback is paused or stopped.
  */
 #include "app/script_playback.h"
 #include "core/log.h"
@@ -41,6 +44,7 @@ namespace
     
     bool g_script_loaded = false;
     bool g_previous_playing = false;
+    bool g_previous_media_loaded = false;
     
     int64_t g_previous_media_ms = -1;
     
@@ -482,8 +486,9 @@ namespace
 
                     const bool media_position_changed = media_ms != g_previous_media_ms;
                     const bool play_state_changed = script_playing != g_previous_playing;
+                    const bool media_loaded_changed = media.loaded != g_previous_media_loaded;
 
-                    if (media_position_changed || play_state_changed)
+                    if (media_position_changed || play_state_changed || media_loaded_changed)
                     {
 
                         keon2_clock(media_ms, script_playing ? 1 : 0);
@@ -493,17 +498,27 @@ namespace
 
                             const int position = script_position_at(media_ms);
 
-                            powerblow_set_keon_position(position);
+                            powerblow_set_keon_position(script_playing ? position : 100);
                             powershot_set_keon_position(position);
                         }
-                        else if (g_script_loaded && g_previous_playing)
+                        else
                         {
 
-                            powerblow_set_keon_position(100);
-                            powershot_set_keon_position(100);
+                            if (!script_playing)
+                            {
+
+                                powerblow_set_keon_position(100);
+                            }
+
+                            if (g_script_loaded && g_previous_playing)
+                            {
+
+                                powershot_set_keon_position(100);
+                            }
                         }
 
                         g_previous_playing = script_playing;
+                        g_previous_media_loaded = media.loaded;
                         g_previous_media_ms = media_ms;
                     }
                 }
