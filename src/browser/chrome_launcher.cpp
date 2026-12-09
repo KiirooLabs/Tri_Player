@@ -11,6 +11,7 @@
  * - The returned HWND is non-owning and is valid only while the session runs.
  */
 #include "browser/chrome_launcher.h"
+#include "core/log.h"
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -617,7 +618,7 @@ void chrome_launcher_return_to_app(void)
 
 bool chrome_launcher_resize_for_page_viewport(int target_css_width, int target_css_height,
                                               int current_css_width, int current_css_height,
-                                              double device_scale_factor)
+                                              double device_scale_factor, bool allow_offscreen_size)
 {
 
     if (target_css_width <= 0 || target_css_height <= 0 ||
@@ -681,39 +682,118 @@ bool chrome_launcher_resize_for_page_viewport(int target_css_width, int target_c
     int target_outer_width = std::max(320, current_outer_width + delta_width);
     int target_outer_height = std::max(240, current_outer_height + delta_height);
 
-    const HMONITOR monitor = MonitorFromWindow(chrome_window, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO monitor_info{};
-    monitor_info.cbSize = sizeof(monitor_info);
-
-    if (monitor && GetMonitorInfoW(monitor, &monitor_info))
+    if (!allow_offscreen_size)
     {
 
-        const int work_width = monitor_info.rcWork.right - monitor_info.rcWork.left;
-        const int work_height = monitor_info.rcWork.bottom - monitor_info.rcWork.top;
-        
-        if (work_width > 0)
+        const HMONITOR monitor = MonitorFromWindow(chrome_window, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO monitor_info{};
+        monitor_info.cbSize = sizeof(monitor_info);
+
+        if (monitor && GetMonitorInfoW(monitor, &monitor_info))
         {
 
-            target_outer_width = std::min(target_outer_width, work_width);
-        }
+            const int work_width = monitor_info.rcWork.right - monitor_info.rcWork.left;
+            const int work_height = monitor_info.rcWork.bottom - monitor_info.rcWork.top;
 
-        if (work_height > 0)
-        {
+            if (work_width > 0)
+            {
 
-            target_outer_height = std::min(target_outer_height, work_height);
+                target_outer_width = std::min(target_outer_width, work_width);
+            }
+
+            if (work_height > 0)
+            {
+
+                target_outer_height = std::min(target_outer_height, work_height);
+            }
         }
     }
+
+    const int maximum_window_dimension = allow_offscreen_size ? 8192 : 4096;
+    target_outer_width = std::clamp(target_outer_width, 320, maximum_window_dimension);
+    target_outer_height = std::clamp(target_outer_height, 240, maximum_window_dimension);
+
+    RECT before_client{};
+    GetClientRect(chrome_window, &before_client);
+
+    WINDOWPLACEMENT before_placement{};
+    before_placement.length = sizeof(before_placement);
+    const bool have_before_placement = GetWindowPlacement(chrome_window, &before_placement) != FALSE;
+
+    MONITORINFO monitor_info{};
+    monitor_info.cbSize = sizeof(monitor_info);
+    const HMONITOR diagnostic_monitor = MonitorFromWindow(chrome_window, MONITOR_DEFAULTTONEAREST);
+    const bool have_monitor_info = diagnostic_monitor &&
+        GetMonitorInfoW(diagnostic_monitor, &monitor_info) != FALSE;
+
+    app_log("chrome_resize",
+            "request hwnd=%p css=%dx%d current=%dx%d dpr=%.3f delta=%d,%d outer=(%ld,%ld)+%ldx%ld client=%ldx%ld zoomed=%d iconic=%d show=%u normal=%ldx%ld style=%08llX exstyle=%08llX",
+            static_cast<void*>(chrome_window), target_css_width, target_css_height,
+            current_css_width, current_css_height, device_scale_factor,
+            delta_width, delta_height,
+            current_bounds.left, current_bounds.top, current_outer_width, current_outer_height,
+            before_client.right - before_client.left, before_client.bottom - before_client.top,
+            IsZoomed(chrome_window) ? 1 : 0, IsIconic(chrome_window) ? 1 : 0,
+            have_before_placement ? before_placement.showCmd : 0,
+            have_before_placement
+                ? before_placement.rcNormalPosition.right - before_placement.rcNormalPosition.left : 0,
+            have_before_placement
+                ? before_placement.rcNormalPosition.bottom - before_placement.rcNormalPosition.top : 0,
+            static_cast<unsigned long long>(GetWindowLongPtrW(chrome_window, GWL_STYLE)),
+            static_cast<unsigned long long>(GetWindowLongPtrW(chrome_window, GWL_EXSTYLE)));
+
+    app_log("chrome_resize",
+            "target_outer=%dx%d allow_offscreen=%d monitor=%d bounds=(%ld,%ld)-(%ld,%ld) work=(%ld,%ld)-(%ld,%ld)",
+            target_outer_width, target_outer_height, allow_offscreen_size ? 1 : 0,
+            have_monitor_info ? 1 : 0,
+            have_monitor_info ? monitor_info.rcMonitor.left : 0,
+            have_monitor_info ? monitor_info.rcMonitor.top : 0,
+            have_monitor_info ? monitor_info.rcMonitor.right : 0,
+            have_monitor_info ? monitor_info.rcMonitor.bottom : 0,
+            have_monitor_info ? monitor_info.rcWork.left : 0,
+            have_monitor_info ? monitor_info.rcWork.top : 0,
+            have_monitor_info ? monitor_info.rcWork.right : 0,
+            have_monitor_info ? monitor_info.rcWork.bottom : 0);
 
     if (target_outer_width == current_outer_width &&
         target_outer_height == current_outer_height)
     {
 
+        app_log("chrome_resize", "SetWindowPos skipped because target outer size already matches current outer size");
         return true;
     }
 
-    return SetWindowPos(chrome_window, nullptr, 0, 0,
-                        target_outer_width, target_outer_height,
-                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) != FALSE;
+    const BOOL positioned = SetWindowPos(chrome_window, nullptr, 0, 0,
+                                         target_outer_width, target_outer_height,
+                                         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+    const DWORD position_error = positioned ? ERROR_SUCCESS : GetLastError();
+
+    RECT after_bounds{};
+    RECT after_client{};
+    const bool have_after_bounds = GetWindowRect(chrome_window, &after_bounds) != FALSE;
+    const bool have_after_client = GetClientRect(chrome_window, &after_client) != FALSE;
+
+    WINDOWPLACEMENT after_placement{};
+    after_placement.length = sizeof(after_placement);
+    const bool have_after_placement = GetWindowPlacement(chrome_window, &after_placement) != FALSE;
+
+    app_log("chrome_resize",
+            "result=%d error=%lu outer=(%ld,%ld)+%ldx%ld client=%ldx%ld zoomed=%d iconic=%d show=%u normal=%ldx%ld",
+            positioned ? 1 : 0, position_error,
+            have_after_bounds ? after_bounds.left : 0,
+            have_after_bounds ? after_bounds.top : 0,
+            have_after_bounds ? after_bounds.right - after_bounds.left : 0,
+            have_after_bounds ? after_bounds.bottom - after_bounds.top : 0,
+            have_after_client ? after_client.right - after_client.left : 0,
+            have_after_client ? after_client.bottom - after_client.top : 0,
+            IsZoomed(chrome_window) ? 1 : 0, IsIconic(chrome_window) ? 1 : 0,
+            have_after_placement ? after_placement.showCmd : 0,
+            have_after_placement
+                ? after_placement.rcNormalPosition.right - after_placement.rcNormalPosition.left : 0,
+            have_after_placement
+                ? after_placement.rcNormalPosition.bottom - after_placement.rcNormalPosition.top : 0);
+
+    return positioned != FALSE;
 }
 
 void chrome_launcher_clear_taskbar_attention(void)

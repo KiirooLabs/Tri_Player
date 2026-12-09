@@ -48,7 +48,6 @@
 #ifndef TRI_PLAYER_BROWSER_WGC_CAPTURE_H
 #define TRI_PLAYER_BROWSER_WGC_CAPTURE_H
 
-#include <chrono>
 #include <cstdint>
 #include <vector>
 
@@ -57,8 +56,6 @@ struct BrowserWgcFrame
     int width = 0;
     int height = 0;
     std::vector<std::uint8_t> bgra;
-    std::chrono::steady_clock::time_point captured_at{};
-    double copy_ms = 0.0;
 };
 
 bool browser_wgc_capture_start(void* chrome_window);

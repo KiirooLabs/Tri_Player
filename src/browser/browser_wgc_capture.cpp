@@ -230,6 +230,12 @@ namespace
         int y = 0;
         int width = 0;
         int height = 0;
+        int client_left_px = 0;
+        int client_top_px = 0;
+        int client_width_px = 0;
+        int client_height_px = 0;
+        int requested_width = 0;
+        int requested_height = 0;
     };
 
     CropRect calculate_page_crop(HWND window, int frame_width, int frame_height)
@@ -296,6 +302,12 @@ namespace
 
         const int requested_width = static_cast<int>(std::lround(css_width * dpr));
         const int requested_height = static_cast<int>(std::lround(css_height * dpr));
+        crop.client_left_px = client_left_px;
+        crop.client_top_px = client_top_px;
+        crop.client_width_px = client_width_px;
+        crop.client_height_px = client_height_px;
+        crop.requested_width = requested_width;
+        crop.requested_height = requested_height;
 
         if (requested_width <= 0 || requested_height <= 0)
         {
@@ -326,12 +338,8 @@ namespace
                             HWND window,
                             ComPtr<ID3D11Texture2D>& staging,
                             BrowserWgcFrame& output,
-                            std::string& error,
-                            double& copy_ms,
-                            std::chrono::steady_clock::time_point frame_received_at)
+                            std::string& error)
     {
-
-        const auto copy_started = std::chrono::steady_clock::now();
 
         try
         {
@@ -391,6 +399,57 @@ namespace
 
             const CropRect crop = calculate_page_crop(window,
                 static_cast<int>(source_desc.Width), static_cast<int>(source_desc.Height));
+            const bool crop_is_offset = crop.x != crop.client_left_px || crop.y != crop.client_top_px;
+            const bool crop_is_smaller_than_viewport =
+                crop.width != crop.requested_width || crop.height != crop.requested_height;
+            if (crop_is_offset || crop_is_smaller_than_viewport)
+            {
+
+                static int last_frame_width = -1;
+                static int last_frame_height = -1;
+                static int last_client_left = -1;
+                static int last_client_top = -1;
+                static int last_client_width = -1;
+                static int last_client_height = -1;
+                static int last_requested_width = -1;
+                static int last_requested_height = -1;
+                static int last_crop_x = -1;
+                static int last_crop_y = -1;
+                static int last_crop_width = -1;
+                static int last_crop_height = -1;
+
+                if (last_frame_width != static_cast<int>(source_desc.Width) ||
+                    last_frame_height != static_cast<int>(source_desc.Height) ||
+                    last_client_left != crop.client_left_px ||
+                    last_client_top != crop.client_top_px ||
+                    last_client_width != crop.client_width_px ||
+                    last_client_height != crop.client_height_px ||
+                    last_requested_width != crop.requested_width ||
+                    last_requested_height != crop.requested_height ||
+                    last_crop_x != crop.x || last_crop_y != crop.y ||
+                    last_crop_width != crop.width || last_crop_height != crop.height)
+                {
+
+                    app_log("browser", "WGC page crop: frame=%dx%d client=(%d,%d)+%dx%d requested=%dx%d crop=(%d,%d)+%dx%d",
+                            static_cast<int>(source_desc.Width), static_cast<int>(source_desc.Height),
+                            crop.client_left_px, crop.client_top_px,
+                            crop.client_width_px, crop.client_height_px,
+                            crop.requested_width, crop.requested_height,
+                            crop.x, crop.y, crop.width, crop.height);
+                    last_frame_width = static_cast<int>(source_desc.Width);
+                    last_frame_height = static_cast<int>(source_desc.Height);
+                    last_client_left = crop.client_left_px;
+                    last_client_top = crop.client_top_px;
+                    last_client_width = crop.client_width_px;
+                    last_client_height = crop.client_height_px;
+                    last_requested_width = crop.requested_width;
+                    last_requested_height = crop.requested_height;
+                    last_crop_x = crop.x;
+                    last_crop_y = crop.y;
+                    last_crop_width = crop.width;
+                    last_crop_height = crop.height;
+                }
+            }
             const std::uint64_t row_bytes = static_cast<std::uint64_t>(crop.width) * 4u;
             const std::uint64_t frame_bytes = row_bytes * static_cast<std::uint64_t>(crop.height);
 
@@ -424,10 +483,6 @@ namespace
             }
             context->Unmap(staging.Get(), 0);
 
-            next.captured_at = frame_received_at;
-            copy_ms = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - copy_started).count();
-            next.copy_ms = copy_ms;
             output = std::move(next);
 
             return true;
@@ -596,16 +651,12 @@ namespace
                         break;
                     }
 
-                    const auto frame_received_at = std::chrono::steady_clock::now();
-                    
                     BrowserWgcFrame captured;
-                    
-                    double copy_ms = 0.0;
                     
                     std::string frame_error;
                     
                     const bool copied = copy_capture_frame(d3d_device.Get(), d3d_context.Get(),
-                        frame, window, staging, captured, frame_error, copy_ms, frame_received_at);
+                        frame, window, staging, captured, frame_error);
                     frame.Close();
                     if (!copied)
                     {

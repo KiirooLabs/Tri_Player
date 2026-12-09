@@ -70,6 +70,9 @@
 #ifndef GL_COLOR_ATTACHMENT0
 #define GL_COLOR_ATTACHMENT0 0x8CE0
 #endif
+#ifndef GL_BGRA
+#define GL_BGRA 0x80E1
+#endif
 #ifndef GL_FRAMEBUFFER_COMPLETE
 #define GL_FRAMEBUFFER_COMPLETE 0x8CD5
 #endif
@@ -159,6 +162,7 @@ namespace
     bool g_panel_acquired = false;
     bool g_panel_has_image = false;
     bool g_panel_visible = false;
+    bool g_panel_texture_dimensions_logged = false;
 
     XrPosef g_panel_pose = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, -1.5f}};
     XrExtent2Df g_panel_size = {1.70f, 1.0625f};
@@ -572,6 +576,7 @@ namespace
         g_panel_acquired = false;
         g_panel_has_image = false;
         g_panel_visible = false;
+        g_panel_texture_dimensions_logged = false;
         g_color_format = 0;
 
         for (XrSpace& aim_space : g_aim_spaces)
@@ -1855,6 +1860,12 @@ bool vr_session_get_panel_pose(float position[3], float orientation_xyzw[4])
     return true;
 }
 
+float vr_session_get_panel_scale(void)
+{
+
+    return g_panel_size.width / 1.70f;
+}
+
 bool vr_session_panel_begin(int width, int height)
 {
 
@@ -1871,6 +1882,7 @@ bool vr_session_panel_begin(int width, int height)
         xrDestroySwapchain(g_panel.handle);
         g_panel = EyeSwapchain();
         g_panel_has_image = false;
+        g_panel_texture_dimensions_logged = false;
     }
 
     if (g_panel.handle == XR_NULL_HANDLE)
@@ -1953,6 +1965,23 @@ bool vr_session_panel_begin(int width, int height)
     g_gl.bind_framebuffer(GL_FRAMEBUFFER, g_framebuffer);
     g_gl.framebuffer_texture_2d(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
                                 g_panel.images[image_index].image, 0);
+    if (!g_panel_texture_dimensions_logged)
+    {
+
+        GLint previous_texture_binding = 0;
+        GLint texture_width = 0;
+        GLint texture_height = 0;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous_texture_binding);
+        glBindTexture(GL_TEXTURE_2D, g_panel.images[image_index].image);
+        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &texture_width);
+        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &texture_height);
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous_texture_binding));
+        app_log("openxr", "UI panel texture: requested=%dx%d actual=%dx%d texture=%u framebuffer=%u",
+                g_panel.width, g_panel.height, texture_width, texture_height,
+                static_cast<unsigned int>(g_panel.images[image_index].image),
+                static_cast<unsigned int>(g_framebuffer));
+        g_panel_texture_dimensions_logged = true;
+    }
     if (g_gl.check_framebuffer_status(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
     {
 
@@ -2352,6 +2381,12 @@ bool vr_session_get_head_pose(float*, float*)
 bool vr_session_get_panel_pose(float*, float*)
 {
     return false;
+}
+
+float vr_session_get_panel_scale(void)
+{
+
+    return 1.0f;
 }
 
 void vr_session_render_frame(unsigned int, int, int, const VideoFormat&)

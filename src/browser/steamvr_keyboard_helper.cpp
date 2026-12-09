@@ -37,6 +37,7 @@ namespace
     constexpr uint32_t kDragHandleTextureWidth = 1024;
     constexpr uint32_t kDragHandleTextureHeight = 40;
     constexpr uint32_t kDragHandleMouseScaleHeight = 256;
+    constexpr float kKeyboardMinDistanceMeters = 0.65f;
 
     constexpr float kDragHandleWidthMeters = 0.62f;
     constexpr float kDragHandleHeightMeters = 0.0242f;
@@ -697,6 +698,27 @@ namespace
         {
 
             world_position[axis] += world_keyboard_offset[axis];
+        }
+
+        const float head_to_keyboard[3] = {
+            world_position[0] - openvr_head_position[0],
+            world_position[1] - openvr_head_position[1],
+            world_position[2] - openvr_head_position[2]
+        };
+        const float head_distance = std::sqrt(
+            head_to_keyboard[0] * head_to_keyboard[0] +
+            head_to_keyboard[1] * head_to_keyboard[1] +
+            head_to_keyboard[2] * head_to_keyboard[2]);
+        const float requested_scale = std::isfinite(anchor.panel_scale)
+            ? std::clamp(anchor.panel_scale, 1.0f, 8.0f) : 1.0f;
+        const float safe_scale = std::max(1.0f, head_distance / kKeyboardMinDistanceMeters);
+        const float keyboard_scale = std::min(requested_scale, safe_scale);
+
+        for (int axis = 0; axis < 3; ++axis)
+        {
+
+            world_position[axis] = openvr_head_position[axis] +
+                head_to_keyboard[axis] / keyboard_scale;
         }
 
         pose_to_matrix(world_position, world_orientation, transform);

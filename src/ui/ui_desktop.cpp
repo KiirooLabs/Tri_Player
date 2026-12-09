@@ -5,6 +5,11 @@
  * controls, menus, settings, file explorer, Browser integration, help/legal
  * views, and shared UI elements used by the VR panel.
  *
+ * VR BROWSER OVERLAY
+ * ------------------
+ * The Browser header and page content share one ImGui window. The browser viewport is
+ * clipped to its child region below the header so webpage frames cannot cover application controls.
+ *
  * Notes:
  * - UI state and drawing are coordinated from the application/render thread.
  * - Keep calls into media, browser, device, and VR subsystems at their existing
@@ -4604,27 +4609,20 @@ static void draw_vr_explorer_overlay(float width)
     if (navigate) open_explorer_directory(navigate_to);
 }
 
-static void draw_vr_docked_overlay(float width, float height, float bar_y)
+static void draw_vr_docked_header_contents(float header_scale)
 {
 
-    if (g_vr_panel_page == VrPanelPage::Closed) return;
-
-    const float x = 24.0f;
-    const float y = 14.0f;
-    const float w = width - 48.0f;
-    const float h = std::max(180.0f, bar_y - y - 12.0f);
-
-    ImGui::SetNextWindowPos(ImVec2(x, y));
-    ImGui::SetNextWindowSize(ImVec2(w, h));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 15.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(22.0f, 16.0f));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(12.0f, 10.0f));
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.035f, 0.042f, 0.055f, 0.97f));
-    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.20f, 0.23f, 0.28f, 0.90f));
-    ImGui::Begin("VRDockedMenuOverlay", nullptr,
-        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
-        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar |
-        ImGuiWindowFlags_NoBringToFrontOnFocus);
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const ImVec2 frame_padding(style.FramePadding.x * header_scale,
+                               style.FramePadding.y * header_scale);
+    const ImVec2 item_spacing(style.ItemSpacing.x * header_scale,
+                              style.ItemSpacing.y * header_scale);
+    const ImVec2 item_inner_spacing(style.ItemInnerSpacing.x * header_scale,
+                                    style.ItemInnerSpacing.y * header_scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, frame_padding);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, item_spacing);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemInnerSpacing, item_inner_spacing);
+    ImGui::SetWindowFontScale(header_scale);
 
     const bool in_settings = g_vr_panel_page == VrPanelPage::VideoSettings;
     const bool in_browser = g_vr_panel_page == VrPanelPage::Browser;
@@ -4633,19 +4631,19 @@ static void draw_vr_docked_overlay(float width, float height, float bar_y)
     ImGui::TextDisabled(in_settings ? "Video format and projection" :
                          (in_browser ? "Hold trigger on header and point to place; thumbsticks move closer/farther" :
                                        "Browse and open a video"));
-    ImGui::SameLine(ImGui::GetWindowWidth() - 310.0f);
-    
+    ImGui::SameLine(ImGui::GetWindowWidth() - 310.0f * header_scale);
+
     if (in_settings || in_browser)
     {
 
-        if (ImGui::Button("Back to Main Menu", ImVec2(170.0f, 38.0f)))
+        if (ImGui::Button("Back to Main Menu", ImVec2(170.0f * header_scale, 38.0f * header_scale)))
         {
 
             if (in_browser) browser_view_close();
             g_vr_panel_page = VrPanelPage::MainMenu;
         }
     }
-    else if (ImGui::Button("Video Settings", ImVec2(170.0f, 38.0f)))
+    else if (ImGui::Button("Video Settings", ImVec2(170.0f * header_scale, 38.0f * header_scale)))
     {
 
         g_vr_panel_page = VrPanelPage::VideoSettings;
@@ -4653,19 +4651,54 @@ static void draw_vr_docked_overlay(float width, float height, float bar_y)
 
     ImGui::SameLine();
 
-    if (ImGui::Button("Close", ImVec2(82.0f, 38.0f)))
+    if (ImGui::Button("Close", ImVec2(82.0f * header_scale, 38.0f * header_scale)))
     {
 
         if (in_browser) browser_view_close();
         g_vr_panel_page = VrPanelPage::Closed;
     }
+
+    ImGui::SetWindowFontScale(1.0f);
+    ImGui::PopStyleVar(3);
+}
+
+static void draw_vr_docked_overlay(float width, float height, float bar_y)
+{
+
+    if (g_vr_panel_page == VrPanelPage::Closed) return;
+
+    const float header_scale = std::clamp(width / 1600.0f, 1.0f, 8.0f);
+    const float x = 24.0f * header_scale;
+    const float y = 14.0f * header_scale;
+    const float w = width - 48.0f * header_scale;
+    const float h = std::max(180.0f * header_scale,
+                             bar_y - y - 12.0f * header_scale);
+
+    ImGui::SetNextWindowPos(ImVec2(x, y));
+    ImGui::SetNextWindowSize(ImVec2(w, h));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 15.0f * header_scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+                        ImVec2(22.0f * header_scale, 16.0f * header_scale));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,
+                        ImVec2(12.0f * header_scale, 10.0f * header_scale));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.035f, 0.042f, 0.055f, 0.97f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.20f, 0.23f, 0.28f, 0.90f));
+    ImGui::Begin("VRDockedMenuOverlay", nullptr,
+        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
+        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar |
+        ImGuiWindowFlags_NoBringToFrontOnFocus);
+    ImGui::PopStyleVar(3);
+
+    const bool in_settings = g_vr_panel_page == VrPanelPage::VideoSettings;
+    const bool in_browser = g_vr_panel_page == VrPanelPage::Browser;
+    draw_vr_docked_header_contents(header_scale);
     ImGui::Separator();
 
-    const ImGuiWindowFlags content_window_flags = (in_settings || in_browser)
+    const ImGuiWindowFlags content_window_flags = in_settings
         ? ImGuiWindowFlags_None
         : (ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     ImGui::BeginChild("VRDockedContent", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None,
-                      content_window_flags);
+                      content_window_flags | ImGuiWindowFlags_NoBackground);
     if (in_settings)
     {
 
@@ -4675,7 +4708,7 @@ static void draw_vr_docked_overlay(float width, float height, float bar_y)
     {
 
         browser_view_draw(ImGui::GetContentRegionAvail(), BrowserRenderSurface::VR);
-        
+
         if (!browser_view_is_open())
         {
 
@@ -4691,7 +4724,6 @@ static void draw_vr_docked_overlay(float width, float height, float bar_y)
 
     ImGui::End();
     ImGui::PopStyleColor(2);
-    ImGui::PopStyleVar(3);
 }
 
 bool ui_vr_browser_page_active(void)

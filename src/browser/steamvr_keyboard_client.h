@@ -65,8 +65,9 @@ struct KeyboardAnchor
     float panel_orientation_xyzw[4];
     float head_position[3];
     float head_orientation_xyzw[4];
+    float panel_scale = 1.0f;
 };
-static_assert(sizeof(KeyboardAnchor) == sizeof(float) * 14,
+static_assert(sizeof(KeyboardAnchor) == sizeof(float) * 15,
               "KeyboardAnchor must remain a tightly packed IPC payload");
 
 

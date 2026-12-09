@@ -42,7 +42,11 @@
  * current_css_width, current_css_height, device_scale_factor) adjusts the outer
  * native window so the web page's inner CSS viewport reaches the requested size.
  * It accounts for the non-page window frame/toolbar and current device scale factor;
- * it does not emulate a viewport inside CDP.
+ * it does not emulate a viewport inside CDP. The optional allow_offscreen_size flag
+ * is reserved for explicit VR resolution-grip adjustments; desktop resizing remains
+ * constrained to the monitor work area, and the default first-open VR path does not
+ * resize Chrome's native window. Explicit VR sizing supports page viewport dimensions
+ * up to 8192 pixels per axis.
  *
  * PATH SELECTION
  * -------------
@@ -77,7 +81,8 @@ void chrome_launcher_clear_taskbar_attention(void);
 
 bool chrome_launcher_resize_for_page_viewport(int target_css_width, int target_css_height,
                                               int current_css_width, int current_css_height,
-                                              double device_scale_factor);
+                                              double device_scale_factor,
+                                              bool allow_offscreen_size = false);
 bool chrome_launcher_browse_for_path(void);
 
 std::wstring chrome_launcher_get_chrome_path(void);

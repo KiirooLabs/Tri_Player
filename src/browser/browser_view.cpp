@@ -9,10 +9,11 @@
  * - This is the browser UI/coordinator; Chrome process management, CDP
  *   transport, and frame capture are implemented in separate files.
  * - Keep background-thread results synchronized before using them in the UI.
+ * - On the VR surface, browser toolbar text, button hit areas, spacing, and padding follow
+ *   the logical panel scale so the controls remain proportionate as the panel grows.
+ * - Toolbar scaling is presentation-only and does not increase the OpenXR framebuffer resolution.
  */
 #include "browser/browser_view.h"
-
-#include "imgui_internal.h"
 
 #include "browser/chrome_launcher.h"
 #include "browser/cdp_client.h"
@@ -21,6 +22,7 @@
 #include "media/vr_session.h"
 #include "net/buttplug_server.h"
 #include "core/log.h"
+#include "imgui_internal.h"
 
 #include <algorithm>
 #include <atomic>
@@ -51,6 +53,7 @@ namespace
     std::atomic<bool> g_page_input_focus{false};
     std::atomic<bool> g_page_fullscreen{false};
     std::atomic<bool> g_screencast_requested{false};
+    bool g_vr_capture_window_resize_active = false;
     std::atomic<std::uint64_t> g_focused_editable_query_sequence{0};
     std::mutex g_focused_editable_query_mutex;
 
@@ -99,7 +102,6 @@ namespace
     unsigned int g_navigation_forward_texture = 0;
     unsigned int g_navigation_refresh_texture = 0;
 
-    bool g_browser_diagnostics_visible = false;
 
     std::filesystem::path browser_bookmarks_file(void)
     {
@@ -465,6 +467,8 @@ namespace
             vr_session_get_head_pose(keyboard_anchor.head_position,
                                     keyboard_anchor.head_orientation_xyzw);
 
+        keyboard_anchor.panel_scale = vr_session_get_panel_scale();
+
         app_log("browser", "VR editable field selected: %zu bytes, selection [%u, %u], %s%s",
                 field.value.size(), field.selection_start, field.selection_end,
                 field.password ? "password" : "text",
@@ -557,204 +561,18 @@ namespace
         return g_current_title;
     }
 
-    const char* render_surface_label(BrowserRenderSurface surface)
-    {
-
-        switch (surface)
-        {
-
-        case BrowserRenderSurface::Desktop: return "DESKTOP";
-        case BrowserRenderSurface::DesktopFullscreen: return "DESKTOP FULLSCREEN";
-        case BrowserRenderSurface::VR: return "VR";
-        }
-
-        return "UNKNOWN";
-    }
-
-    struct BrowserRenderMetrics
-    {
-
-        int canvas_width = 0;
-        int canvas_height = 0;
-        int panel_logical_width = 0;
-        int panel_logical_height = 0;
-        int panel_pixel_width = 0;
-        int panel_pixel_height = 0;
-        int chrome_css_width = 0;
-        int chrome_css_height = 0;
-        int capture_limit_width = 0;
-        int capture_limit_height = 0;
-        int texture_width = 0;
-        int texture_height = 0;
-
-        double framebuffer_scale_x = 1.0;
-        double framebuffer_scale_y = 1.0;
-        double dpr = 1.0;
-        double decode_ms = 0.0;
-        double upload_ms = 0.0;
-        double upload_interval_ms = 0.0;
-        double frame_age_ms = 0.0;
-
-        std::uint64_t decoded_frames = 0;
-        std::uint64_t uploaded_frames = 0;
-
-        bool using_wgc = false;
-    };
-
-    BrowserRenderMetrics collect_browser_render_metrics(ImVec2 image_size)
-    {
-
-        BrowserRenderMetrics metrics;
-
-        const ImGuiIO& io = ImGui::GetIO();
-
-        metrics.canvas_width = static_cast<int>(std::lround(io.DisplaySize.x));
-        metrics.canvas_height = static_cast<int>(std::lround(io.DisplaySize.y));
-        metrics.panel_logical_width = static_cast<int>(std::lround(image_size.x));
-        metrics.panel_logical_height = static_cast<int>(std::lround(image_size.y));
-        metrics.framebuffer_scale_x = std::max(0.1f, io.DisplayFramebufferScale.x);
-        metrics.framebuffer_scale_y = std::max(0.1f, io.DisplayFramebufferScale.y);
-        metrics.panel_pixel_width = static_cast<int>(std::lround(image_size.x * metrics.framebuffer_scale_x));
-        metrics.panel_pixel_height = static_cast<int>(std::lround(image_size.y * metrics.framebuffer_scale_y));
-
-        cdp_client_get_viewport_metrics(&metrics.chrome_css_width,
-                                        &metrics.chrome_css_height, &metrics.dpr);
-        cdp_client_get_capture_size(&metrics.capture_limit_width, &metrics.capture_limit_height);
-        BrowserCaptureDiagnostics capture{};
-        browser_capture_get_diagnostics(&capture);
-
-        metrics.texture_width = capture.texture_width;
-        metrics.texture_height = capture.texture_height;
-        metrics.decode_ms = capture.decode_ms;
-        metrics.upload_ms = capture.upload_ms;
-        metrics.upload_interval_ms = capture.upload_interval_ms;
-        metrics.frame_age_ms = capture.frame_age_ms;
-        metrics.decoded_frames = capture.decoded_frames;
-        metrics.uploaded_frames = capture.uploaded_frames;
-        metrics.using_wgc = capture.using_wgc;
-
-        return metrics;
-    }
-
-    void format_browser_render_metrics(const BrowserRenderMetrics& m,
-                                    BrowserRenderSurface surface,
-                                    char* output, size_t output_size)
-    {
-
-        if (!output || output_size == 0)
-        {
-
-            return;
-        }
-
-        const double chrome_device_width = m.chrome_css_width * m.dpr;
-        const double chrome_device_height = m.chrome_css_height * m.dpr;
-        const double horizontal_scale = m.panel_pixel_width > 0 && m.texture_width > 0
-            ? static_cast<double>(m.panel_pixel_width) / m.texture_width : 0.0;
-        const double vertical_scale = m.panel_pixel_height > 0 && m.texture_height > 0
-            ? static_cast<double>(m.panel_pixel_height) / m.texture_height : 0.0;
-        const double upload_fps = m.upload_interval_ms > 0.01 ? 1000.0 / m.upload_interval_ms : 0.0;
-        const double panel_aspect = m.panel_pixel_height > 0
-            ? static_cast<double>(m.panel_pixel_width) / m.panel_pixel_height : 0.0;
-        const double texture_aspect = m.texture_height > 0
-            ? static_cast<double>(m.texture_width) / m.texture_height : 0.0;
-        std::snprintf(output, output_size,
-            "%s | Canvas %dx%d logical | Panel %dx%d logical / %dx%d device px\n"
-            "Chrome %dx%d CSS @ %.2fx = %.0fx%.0f device px | Capture cap %dx%d | Texture %dx%d\n"
-            "Display/texture %.3fx %.3fx | Aspect panel/texture %.3f/%.3f | %s %.2f ms | GL upload %.2f ms\n"
-            "Frame age %.1f ms | %.1f fps | frames captured/uploaded %llu/%llu | %s",
-            render_surface_label(surface), m.canvas_width, m.canvas_height,
-            m.panel_logical_width, m.panel_logical_height,
-            m.panel_pixel_width, m.panel_pixel_height,
-            m.chrome_css_width, m.chrome_css_height, m.dpr,
-            chrome_device_width, chrome_device_height,
-            m.capture_limit_width, m.capture_limit_height,
-            m.texture_width, m.texture_height,
-            horizontal_scale, vertical_scale, panel_aspect, texture_aspect,
-            m.using_wgc ? "WGC copy" : "JPEG decode", m.decode_ms,
-            m.upload_ms, m.frame_age_ms, upload_fps,
-            static_cast<unsigned long long>(m.decoded_frames),
-            static_cast<unsigned long long>(m.uploaded_frames),
-            m.using_wgc ? "WGC BGRA" : "JPEG q95 fallback");
-    }
-
-    struct BrowserRenderLogState
-    {
-
-        BrowserRenderMetrics last{};
-        bool initialized = false;
-        std::chrono::steady_clock::time_point last_log{};
-    };
-
-    void log_browser_render_metrics(const BrowserRenderMetrics& m, BrowserRenderSurface surface)
-    {
-
-        static BrowserRenderLogState states[3];
-        const size_t index = surface == BrowserRenderSurface::Desktop ? 0u :
-                            surface == BrowserRenderSurface::DesktopFullscreen ? 1u : 2u;
-        BrowserRenderLogState& state = states[index];
-        const auto now = std::chrono::steady_clock::now();
-        const bool dimensions_changed = !state.initialized ||
-            m.canvas_width != state.last.canvas_width || m.canvas_height != state.last.canvas_height ||
-            m.panel_pixel_width != state.last.panel_pixel_width || m.panel_pixel_height != state.last.panel_pixel_height ||
-            m.chrome_css_width != state.last.chrome_css_width || m.chrome_css_height != state.last.chrome_css_height ||
-            std::fabs(m.dpr - state.last.dpr) > 0.01 ||
-            m.capture_limit_width != state.last.capture_limit_width ||
-            m.capture_limit_height != state.last.capture_limit_height ||
-            m.texture_width != state.last.texture_width || m.texture_height != state.last.texture_height ||
-            m.using_wgc != state.last.using_wgc;
-        const bool periodic = state.last_log.time_since_epoch().count() == 0 ||
-            now - state.last_log >= std::chrono::seconds(5);
-        if (!dimensions_changed && !periodic)
-        {
-
-            return;
-        }
-
-        char diagnostic_text[768] = {};
-        format_browser_render_metrics(m, surface, diagnostic_text, sizeof(diagnostic_text));
-        app_log("browser", "Render diagnostics: %s", diagnostic_text);
-        state.last = m;
-        state.initialized = true;
-        state.last_log = now;
-    }
-
-    void draw_browser_render_diagnostics(ImVec2 image_min, ImVec2 image_size,
-                                        BrowserRenderSurface surface)
-    {
-
-        const BrowserRenderMetrics metrics = collect_browser_render_metrics(image_size);
-        log_browser_render_metrics(metrics, surface);
-        if (!g_browser_diagnostics_visible)
-        {
-
-            return;
-        }
-
-        char diagnostic_text[768] = {};
-        format_browser_render_metrics(metrics, surface, diagnostic_text, sizeof(diagnostic_text));
-        const float max_width = std::max(300.0f, std::min(image_size.x - 16.0f, 1120.0f));
-        const ImVec2 text_size = ImGui::CalcTextSize(diagnostic_text, nullptr, false, max_width - 16.0f);
-        const ImVec2 box_min(image_min.x + 8.0f, image_min.y + 8.0f);
-        const ImVec2 box_max(box_min.x + std::min(max_width, text_size.x + 18.0f),
-                            box_min.y + text_size.y + 14.0f);
-        ImDrawList* draw_list = ImGui::GetWindowDrawList();
-        draw_list->AddRectFilled(box_min, box_max, IM_COL32(8, 12, 18, 225), 5.0f);
-        draw_list->AddRect(box_min, box_max, IM_COL32(110, 145, 175, 200), 5.0f);
-        draw_list->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
-                        ImVec2(box_min.x + 8.0f, box_min.y + 7.0f),
-                        IM_COL32(230, 238, 245, 255), diagnostic_text, nullptr,
-                        max_width - 16.0f);
-    }
-
-    void update_capture_size_from_panel_size(const ImVec2& available_size, bool resize_chrome_window = true)
+    void update_capture_size_from_panel_size(const ImVec2& available_size, bool resize_chrome_window = true,
+                                             bool allow_offscreen_resize = false)
     {
 
         const ImGuiIO& io = ImGui::GetIO();
         const float framebuffer_scale_x = std::max(0.1f, io.DisplayFramebufferScale.x);
         const float framebuffer_scale_y = std::max(0.1f, io.DisplayFramebufferScale.y);
-        const int width = std::clamp(static_cast<int>(std::lround(available_size.x * framebuffer_scale_x)), 320, 4096);
-        const int height = std::clamp(static_cast<int>(std::lround(available_size.y * framebuffer_scale_y)), 240, 4096);
+        const int maximum_capture_dimension = allow_offscreen_resize ? 8192 : 4096;
+        const int width = std::clamp(static_cast<int>(std::lround(available_size.x * framebuffer_scale_x)),
+                                     320, maximum_capture_dimension);
+        const int height = std::clamp(static_cast<int>(std::lround(available_size.y * framebuffer_scale_y)),
+                                      240, maximum_capture_dimension);
 
         static int pending_width = 0;
         static int pending_height = 0;
@@ -826,7 +644,7 @@ namespace
                 now - last_viewport_request >= std::chrono::milliseconds(600)))
             {
 
-                if (cdp_client_match_viewport_to_size(width, height))
+                if (cdp_client_match_viewport_to_size(width, height, allow_offscreen_resize))
                 {
 
                     last_viewport_request = now;
@@ -1734,7 +1552,6 @@ void browser_view_draw_fullscreen(ImVec2 screen_pos, ImVec2 size)
             g_page_input_focus.store(true);
         }
 
-        draw_browser_render_diagnostics(image_min, content_size, BrowserRenderSurface::DesktopFullscreen);
     }
     else
     {
@@ -1912,8 +1729,26 @@ void browser_view_draw(ImVec2 size, BrowserRenderSurface surface)
         g_suppress_ctrl_l_until_release = true;
     }
 
-    const float frame_height = ImGui::GetFrameHeight();
-    const float close_width = std::max(62.0f, frame_height * 2.1f);
+    const float vr_toolbar_scale = surface == BrowserRenderSurface::VR
+        ? std::max(1.0f, io.DisplaySize.x / 1600.0f) : 1.0f;
+    const ImGuiStyle& base_style = ImGui::GetStyle();
+    const float base_frame_height = ImGui::GetFrameHeight();
+    const float frame_height = base_frame_height * vr_toolbar_scale;
+    const float close_width = std::max(62.0f * vr_toolbar_scale, frame_height * 2.1f);
+    const ImVec2 toolbar_window_padding(base_style.WindowPadding.x * vr_toolbar_scale,
+                                        base_style.WindowPadding.y * vr_toolbar_scale);
+    const ImVec2 toolbar_frame_padding(base_style.FramePadding.x * vr_toolbar_scale,
+                                       base_style.FramePadding.y * vr_toolbar_scale);
+    const ImVec2 toolbar_item_spacing(base_style.ItemSpacing.x * vr_toolbar_scale,
+                                      base_style.ItemSpacing.y * vr_toolbar_scale);
+    const ImVec2 toolbar_item_inner_spacing(base_style.ItemInnerSpacing.x * vr_toolbar_scale,
+                                            base_style.ItemInnerSpacing.y * vr_toolbar_scale);
+    const float toolbar_child_rounding = base_style.ChildRounding * vr_toolbar_scale;
+    const float toolbar_child_border_size = base_style.ChildBorderSize * vr_toolbar_scale;
+    const float toolbar_frame_rounding = base_style.FrameRounding * vr_toolbar_scale;
+    const float toolbar_frame_border_size = base_style.FrameBorderSize * vr_toolbar_scale;
+    const float toolbar_vertical_padding = std::max(0.0f, base_style.WindowPadding.y) * vr_toolbar_scale;
+    const float toolbar_height = frame_height + toolbar_vertical_padding * 2.0f;
     const bool chrome_running = chrome_launcher_is_running();
     const bool page_ready = cdp_client_is_page_ready();
 
@@ -1960,11 +1795,18 @@ void browser_view_draw(ImVec2 size, BrowserRenderSurface surface)
         g_address_initialized = true;
     }
 
-    const float toolbar_vertical_padding = std::max(0.0f, ImGui::GetStyle().WindowPadding.y);
-    const float toolbar_height = frame_height + toolbar_vertical_padding * 2.0f;
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, toolbar_window_padding);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, toolbar_frame_padding);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, toolbar_item_spacing);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemInnerSpacing, toolbar_item_inner_spacing);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, toolbar_child_rounding);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, toolbar_child_border_size);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, toolbar_frame_rounding);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, toolbar_frame_border_size);
 
     ImGui::BeginChild("BrowserToolbar", ImVec2(0.0f, toolbar_height),
                       ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoScrollbar);
+    ImGui::SetWindowFontScale(vr_toolbar_scale);
 
     auto draw_navigation_button = [&](const char* id, unsigned int texture,
                                       const char* fallback, const char* tooltip) -> bool
@@ -2023,9 +1865,9 @@ void browser_view_draw(ImVec2 size, BrowserRenderSurface surface)
     const float bookmark_button_width = frame_height + item_spacing;
     const float toolbar_close_width = surface == BrowserRenderSurface::VR ? 0.0f : close_width;
     const float reserved_width = toolbar_close_width + bp_indicator_width +
-        (cdp_client_is_loading() ? 74.0f + item_spacing : 0.0f) +
+        (cdp_client_is_loading() ? 74.0f * vr_toolbar_scale + item_spacing : 0.0f) +
         bookmark_button_width + item_spacing;
-    const float address_width = std::max(80.0f,
+    const float address_width = std::max(80.0f * vr_toolbar_scale,
         ImGui::GetContentRegionAvail().x - reserved_width);
     ImGui::SetNextItemWidth(address_width);
 
@@ -2134,6 +1976,7 @@ void browser_view_draw(ImVec2 size, BrowserRenderSurface surface)
                                       keyboard_anchor.panel_orientation_xyzw) &&
             vr_session_get_head_pose(keyboard_anchor.head_position,
                                      keyboard_anchor.head_orientation_xyzw);
+        keyboard_anchor.panel_scale = vr_session_get_panel_scale();
         if (steamvr_keyboard::request(std::string(g_address_buffer),
                                       have_browser_pose ? &keyboard_anchor : nullptr,
                                       false, false, selection_start, selection_end))
@@ -2260,6 +2103,7 @@ void browser_view_draw(ImVec2 size, BrowserRenderSurface surface)
     }
 
     ImGui::EndChild();
+    ImGui::PopStyleVar(8);
 
     if (!g_browser_open.load())
     {
@@ -2272,7 +2116,35 @@ void browser_view_draw(ImVec2 size, BrowserRenderSurface surface)
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 
     const ImVec2 content_size = ImGui::GetContentRegionAvail();
-    update_capture_size_from_panel_size(content_size);
+    const float framebuffer_scale_x = std::max(0.1f, io.DisplayFramebufferScale.x);
+    const float framebuffer_scale_y = std::max(0.1f, io.DisplayFramebufferScale.y);
+    const bool vr_panel_layout_expanded = surface == BrowserRenderSurface::VR &&
+        (io.DisplaySize.x > 1600.5f || io.DisplaySize.y > 1000.5f);
+    if (vr_panel_layout_expanded)
+    {
+
+        g_vr_capture_window_resize_active = true;
+    }
+    const bool resize_chrome_window = surface != BrowserRenderSurface::VR;
+    update_capture_size_from_panel_size(content_size, resize_chrome_window,
+                                        surface == BrowserRenderSurface::VR && g_vr_capture_window_resize_active);
+    if (surface == BrowserRenderSurface::VR && !vr_panel_layout_expanded &&
+        g_vr_capture_window_resize_active)
+    {
+
+        const int target_width = std::clamp(static_cast<int>(std::lround(content_size.x * framebuffer_scale_x)), 320, 4096);
+        const int target_height = std::clamp(static_cast<int>(std::lround(content_size.y * framebuffer_scale_y)), 240, 4096);
+        if (cdp_client_is_viewport_matched(target_width, target_height))
+        {
+
+            g_vr_capture_window_resize_active = false;
+        }
+    }
+    if (surface != BrowserRenderSurface::VR)
+    {
+
+        g_vr_capture_window_resize_active = false;
+    }
     const std::string status = connection_status_copy();
     const std::string profile = wide_to_utf8(chrome_launcher_get_profile_directory());
     const bool connected = cdp_client_is_connected();
@@ -2297,12 +2169,10 @@ void browser_view_draw(ImVec2 size, BrowserRenderSurface surface)
 
             g_page_input_focus.store(true);
         }
-        draw_browser_render_diagnostics(image_min, image_size, surface);
     }
     else
     {
 
-        draw_browser_render_diagnostics(ImGui::GetCursorScreenPos(), content_size, surface);
         
         const char* heading = page_ready ? "WAITING FOR FIRST PAGE FRAME" :
                               (connected ? "ATTACHING TO PAGE" : "BROWSER SETUP");

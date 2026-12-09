@@ -30,7 +30,7 @@
  *   Releases the capture subsystem completely during application teardown.
  *
  * browser_capture_stream_is_running() / browser_capture_is_using_wgc()
- *   Report stream state and active backend for status/diagnostics.
+ *   Report stream state and active backend for UI status checks.
  *
  * FRAME INPUT AND OUTPUT
  * ----------------------
@@ -52,10 +52,6 @@
  *   Returns the current texture ID and reports its dimensions. The returned GL
  *   object is owned by this module; callers should bind/draw it, not delete it.
  *
- * browser_capture_get_diagnostics(diagnostics)
- *   Copies capture/upload counters and timings, including frame age, so performance
- *   problems can be separated into decode/copy cost versus GL upload latency.
- *
  * THREADING RULE
  * --------------
  * Worker threads produce frames; only the GL/context thread uploads or consumes
@@ -65,7 +61,6 @@
 #ifndef TRI_PLAYER_BROWSER_CAPTURE_H
 #define TRI_PLAYER_BROWSER_CAPTURE_H
 
-#include <cstdint>
 #include <string>
 
 bool browser_capture_start(void* chrome_window);
@@ -80,24 +75,5 @@ void browser_capture_set_page_viewport(int css_width, int css_height, double dev
 
 void browser_capture_update(void);
 unsigned int browser_capture_texture(int* width, int* height);
-
-struct BrowserCaptureDiagnostics
-{
-
-    int texture_width = 0;
-    int texture_height = 0;
-
-    double decode_ms = 0.0; 
-    double upload_ms = 0.0;
-    double upload_interval_ms = 0.0;
-    double frame_age_ms = 0.0;
-
-    std::uint64_t decoded_frames = 0;
-    std::uint64_t uploaded_frames = 0;
-
-    bool using_wgc = false;
-};
-
-void browser_capture_get_diagnostics(BrowserCaptureDiagnostics* diagnostics);
 
 #endif

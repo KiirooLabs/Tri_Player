@@ -9,6 +9,8 @@
  * - Capture/decode work is separated from rendering; OpenGL texture work must
  *   remain on the thread that owns the graphics context.
  * - Windows Graphics Capture is preferred when it is available.
+ * - VR capture supports high-resolution frames up to 8192 pixels per axis within the
+ *   bounded decoded-frame memory budget.
  */
 #include "browser/browser_capture.h"
 
@@ -39,7 +41,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <array>
 #include <condition_variable>
 #include <cstdint>
@@ -64,7 +65,6 @@ struct DecodedFrame
     int height = 0;
     bool bgra = false;
 
-    std::chrono::steady_clock::time_point received_at{};
     std::vector<std::uint8_t> pixels;
 };
 
@@ -76,7 +76,6 @@ bool g_stop = false;
 bool g_has_encoded_frame = false;
 
 std::string g_encoded_frame;
-std::chrono::steady_clock::time_point g_encoded_received_at{};
 DecodedFrame g_latest_decoded_frame;
 
 bool g_has_decoded_frame = false;
@@ -89,14 +88,6 @@ GLuint g_texture = 0;
 int g_texture_width = 0;
 int g_texture_height = 0;
 
-std::atomic<double> g_last_decode_ms{0.0};
-std::atomic<double> g_last_upload_ms{0.0};
-std::atomic<double> g_last_upload_interval_ms{0.0};
-std::atomic<double> g_last_frame_age_ms{0.0};
-
-std::atomic<std::uint64_t> g_decoded_frames{0};
-std::atomic<std::uint64_t> g_uploaded_frames{0};
-std::chrono::steady_clock::time_point g_previous_upload_time{};
 
 bool decode_base64(const std::string& input, std::vector<std::uint8_t>& output)
 {
@@ -128,7 +119,7 @@ bool decode_base64(const std::string& input, std::vector<std::uint8_t>& output)
 
     output.clear();
 
-    if (input.empty() || input.size() > (16u * 1024u * 1024u) || (input.size() % 4u) != 0u)
+    if (input.empty() || input.size() > (64u * 1024u * 1024u) || (input.size() % 4u) != 0u)
     {
 
         return false;
@@ -185,7 +176,7 @@ bool decode_jpeg_wic(IWICImagingFactory* factory,
                      DecodedFrame& frame)
 {
 
-    if (!factory || jpeg.empty() || jpeg.size() > 16u * 1024u * 1024u ||
+    if (!factory || jpeg.empty() || jpeg.size() > 64u * 1024u * 1024u ||
         jpeg.size() > static_cast<size_t>(MAXDWORD))
     {
 
@@ -254,7 +245,7 @@ bool decode_jpeg_wic(IWICImagingFactory* factory,
 
     result = converter->GetSize(&width, &height);
 
-    if (FAILED(result) || width == 0 || height == 0 || width > 4096 || height > 4096)
+    if (FAILED(result) || width == 0 || height == 0 || width > 8192 || height > 8192)
     {
 
         return false;
@@ -329,7 +320,6 @@ void decode_worker_main(void)
     {
 
         std::string encoded;
-        std::chrono::steady_clock::time_point received_at{};
 
         {
 
@@ -343,11 +333,8 @@ void decode_worker_main(void)
             }
 
             encoded.swap(g_encoded_frame);
-            received_at = g_encoded_received_at;
             g_has_encoded_frame = false;
         }
-
-        const auto decode_started = std::chrono::steady_clock::now();
 
         std::vector<std::uint8_t> jpeg;
         DecodedFrame decoded;
@@ -355,11 +342,6 @@ void decode_worker_main(void)
         if (decode_base64(encoded, jpeg) && decode_jpeg_wic(factory.Get(), jpeg, decoded))
         {
 
-            const auto decode_finished = std::chrono::steady_clock::now();
-            decoded.received_at = received_at;
-            g_last_decode_ms.store(std::chrono::duration<double, std::milli>(
-                decode_finished - decode_started).count());
-            g_decoded_frames.fetch_add(1);
             std::lock_guard<std::mutex> lock(g_mutex);
 
             if (!g_stop)
@@ -418,17 +400,8 @@ bool browser_capture_start(void* chrome_window)
         g_has_decoded_frame = false;
         g_decode_failure_logged = false;
         g_encoded_frame.clear();
-        g_encoded_received_at = {};
         g_latest_decoded_frame = {};
     }
-
-    g_last_decode_ms.store(0.0);
-    g_last_upload_ms.store(0.0);
-    g_last_upload_interval_ms.store(0.0);
-    g_last_frame_age_ms.store(0.0);
-    g_decoded_frames.store(0);
-    g_uploaded_frames.store(0);
-    g_previous_upload_time = {};
 
     if (chrome_window && browser_wgc_capture_start(chrome_window))
     {
@@ -532,7 +505,6 @@ void browser_capture_shutdown(void)
 
     g_texture_width = 0;
     g_texture_height = 0;
-    g_previous_upload_time = {};
 }
 
 bool browser_capture_stream_is_running(void)
@@ -568,7 +540,7 @@ void browser_capture_set_page_viewport(int css_width, int css_height, double dev
 void browser_capture_submit_jpeg_base64(const std::string& encoded_jpeg)
 {
 
-    if (g_wgc_backend.load() || !g_stream_running.load() || encoded_jpeg.empty() || encoded_jpeg.size() > (16u * 1024u * 1024u))
+    if (g_wgc_backend.load() || !g_stream_running.load() || encoded_jpeg.empty() || encoded_jpeg.size() > (64u * 1024u * 1024u))
     {
 
         return;
@@ -583,7 +555,6 @@ void browser_capture_submit_jpeg_base64(const std::string& encoded_jpeg)
         }
 
         g_encoded_frame = encoded_jpeg;
-        g_encoded_received_at = std::chrono::steady_clock::now();
         g_has_encoded_frame = true;
     }
 
@@ -610,10 +581,7 @@ void browser_capture_update(void)
         frame.height = wgc_frame.height;
         frame.bgra = true;
 
-        frame.received_at = wgc_frame.captured_at;
         frame.pixels = std::move(wgc_frame.bgra);
-        g_last_decode_ms.store(wgc_frame.copy_ms);
-        g_decoded_frames.fetch_add(1);
     }
     else
     {
@@ -643,24 +611,6 @@ void browser_capture_update(void)
 
         return;
     }
-
-    const auto upload_started = std::chrono::steady_clock::now();
-    const auto upload_now = upload_started;
-
-    if (frame.received_at.time_since_epoch().count() != 0)
-    {
-
-        g_last_frame_age_ms.store(std::chrono::duration<double, std::milli>(
-            upload_now - frame.received_at).count());
-    }
-    if (g_previous_upload_time.time_since_epoch().count() != 0)
-    {
-
-        g_last_upload_interval_ms.store(std::chrono::duration<double, std::milli>(
-            upload_now - g_previous_upload_time).count());
-    }
-
-    g_previous_upload_time = upload_now;
 
     GLint previous_texture = 0;
     GLint previous_unpack_alignment = 4;
@@ -705,11 +655,6 @@ void browser_capture_update(void)
 
     glPixelStorei(GL_UNPACK_ALIGNMENT, previous_unpack_alignment);
     glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous_texture));
-
-    const auto upload_finished = std::chrono::steady_clock::now();
-    g_last_upload_ms.store(std::chrono::duration<double, std::milli>(
-        upload_finished - upload_started).count());
-    g_uploaded_frames.fetch_add(1);
 }
 
 unsigned int browser_capture_texture(int* width, int* height)
@@ -730,22 +675,3 @@ unsigned int browser_capture_texture(int* width, int* height)
     return static_cast<unsigned int>(g_texture);
 }
 
-void browser_capture_get_diagnostics(BrowserCaptureDiagnostics* diagnostics)
-{
-
-    if (!diagnostics)
-    {
-
-        return;
-    }
-
-    diagnostics->texture_width = g_texture_width;
-    diagnostics->texture_height = g_texture_height;
-    diagnostics->decode_ms = g_last_decode_ms.load();
-    diagnostics->upload_ms = g_last_upload_ms.load();
-    diagnostics->upload_interval_ms = g_last_upload_interval_ms.load();
-    diagnostics->frame_age_ms = g_last_frame_age_ms.load();
-    diagnostics->decoded_frames = g_decoded_frames.load();
-    diagnostics->uploaded_frames = g_uploaded_frames.load();
-    diagnostics->using_wgc = g_wgc_backend.load();
-}

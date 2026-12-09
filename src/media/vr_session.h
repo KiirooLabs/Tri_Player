@@ -114,6 +114,7 @@ bool vr_session_consume_panel_toggle(void);
 bool vr_session_consume_pause(void);
 bool vr_session_get_head_pose(float position[3], float orientation_xyzw[4]);
 bool vr_session_get_panel_pose(float position[3], float orientation_xyzw[4]);
+float vr_session_get_panel_scale(void);
 bool vr_session_panel_begin(int width, int height);
 void vr_session_panel_end(void);
 void vr_session_set_panel(bool visible, const float position[3], const float orientation_xyzw[4],

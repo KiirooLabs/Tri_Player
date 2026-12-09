@@ -39,13 +39,14 @@
  *
  * VIEWPORT / CAPTURE COORDINATION
  * -------------------------------
- * cdp_client_get_viewport_size() and cdp_client_get_viewport_metrics() query the
- * actual Chrome page viewport; the latter also returns CSS dimensions and DPR.
- * cdp_client_get_capture_size() returns the current maximum screencast raster size.
+ * cdp_client_get_viewport_size() queries the actual Chrome page viewport.
+ * Explicit VR resizing can request page and capture dimensions up to 8192 pixels per axis;
+ * the first-open VR path does not request native Chrome window resizing.
  *
- * cdp_client_match_viewport_to_size(physical_width, physical_height) coordinates
- * with chrome_launcher to resize the native Chrome window until the actual page
- * viewport matches the panel's physical pixel size. cdp_client_is_viewport_matched()
+ * cdp_client_match_viewport_to_size(physical_width, physical_height, allow_offscreen_resize)
+ * coordinates with chrome_launcher to resize the native Chrome window until the actual
+ * page viewport matches the panel's physical pixel size. Offscreen sizing is reserved
+ * for explicit VR resolution-grip changes. cdp_client_is_viewport_matched()
  * confirms the match. This intentionally resizes the real browser window instead
  * of applying a device-metrics emulation override, so captured pixels correspond
  * to what the native Chrome window actually displays.
@@ -116,9 +117,8 @@ bool cdp_client_is_connected(void);
 bool cdp_client_is_page_ready(void);
 bool cdp_client_is_loading(void);
 bool cdp_client_get_viewport_size(int* width, int* height);
-bool cdp_client_get_viewport_metrics(int* css_width, int* css_height, double* device_pixel_ratio);
-void cdp_client_get_capture_size(int* width, int* height);
-bool cdp_client_match_viewport_to_size(int physical_width, int physical_height);
+bool cdp_client_match_viewport_to_size(int physical_width, int physical_height,
+                                       bool allow_offscreen_resize = false);
 bool cdp_client_is_viewport_matched(int physical_width, int physical_height);
 
 bool cdp_client_navigate(const std::string& url);

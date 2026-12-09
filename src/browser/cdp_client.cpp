@@ -1169,7 +1169,7 @@ namespace
     }
 
     bool queue_viewport_match_probe(int physical_width, int physical_height, int attempt,
-                                    std::uint64_t generation)
+                                    std::uint64_t generation, bool allow_offscreen_resize)
     {
 
         if (generation != g_viewport_generation.load() ||
@@ -1196,7 +1196,7 @@ namespace
         };
 
         return queue_command("Runtime.evaluate", params, session,
-            [physical_width, physical_height, attempt, generation](const Json& response)
+            [physical_width, physical_height, attempt, generation, allow_offscreen_resize](const Json& response)
             {
 
                 if (generation != g_viewport_generation.load())
@@ -1296,7 +1296,7 @@ namespace
                 if (!chrome_launcher_resize_for_page_viewport(
                         target_css_width, target_css_height,
                         current_css_width, current_css_height,
-                        device_scale_factor))
+                        device_scale_factor, allow_offscreen_resize))
                 {
 
                     app_log("cdp", "Could not resize Chrome's native window to match the Browser panel; will retry");
@@ -1305,7 +1305,8 @@ namespace
                     return;
                 }
 
-                if (!queue_viewport_match_probe(physical_width, physical_height, attempt + 1, generation))
+                if (!queue_viewport_match_probe(physical_width, physical_height, attempt + 1, generation,
+                                                allow_offscreen_resize))
                 {
                     finish_probe();
                 }
@@ -1872,27 +1873,9 @@ bool cdp_client_get_viewport_size(int* width, int* height)
     return w > 0 && h > 0;
 }
 
-bool cdp_client_get_viewport_metrics(int* css_width, int* css_height, double* device_pixel_ratio)
-{
-    const int width = g_page_viewport_width.load();
-    const int height = g_page_viewport_height.load();
-    const double dpr = g_page_viewport_dpr.load();
 
-    if (css_width) *css_width = width;
-    if (css_height) *css_height = height;
-    if (device_pixel_ratio) *device_pixel_ratio = dpr;
-
-    return width > 0 && height > 0 && std::isfinite(dpr) && dpr > 0.1;
-}
-
-void cdp_client_get_capture_size(int* width, int* height)
-{
-
-    if (width) *width = g_capture_max_width.load();
-    if (height) *height = g_capture_max_height.load();
-}
-
-bool cdp_client_match_viewport_to_size(int physical_width, int physical_height)
+bool cdp_client_match_viewport_to_size(int physical_width, int physical_height,
+                                       bool allow_offscreen_resize)
 {
 
     if (!g_page_ready.load() || physical_width <= 0 || physical_height <= 0)
@@ -1901,8 +1884,9 @@ bool cdp_client_match_viewport_to_size(int physical_width, int physical_height)
         return false;
     }
 
-    physical_width = std::clamp(physical_width, 320, 4096);
-    physical_height = std::clamp(physical_height, 240, 4096);
+    const int maximum_viewport_dimension = allow_offscreen_resize ? 8192 : 4096;
+    physical_width = std::clamp(physical_width, 320, maximum_viewport_dimension);
+    physical_height = std::clamp(physical_height, 240, maximum_viewport_dimension);
 
     const std::uint64_t generation = g_viewport_generation.load();
     const int old_width = g_viewport_target_width.exchange(physical_width);
@@ -1937,7 +1921,8 @@ bool cdp_client_match_viewport_to_size(int physical_width, int physical_height)
         return false;
     }
 
-    if (!queue_viewport_match_probe(physical_width, physical_height, 0, generation))
+    if (!queue_viewport_match_probe(physical_width, physical_height, 0, generation,
+                                    allow_offscreen_resize))
     {
 
         if (generation == g_viewport_generation.load())
@@ -2377,8 +2362,8 @@ bool cdp_client_set_capture_size(int width, int height)
         return false;
     }
 
-    width = std::clamp(width, 320, 4096);
-    height = std::clamp(height, 240, 4096);
+    width = std::clamp(width, 320, 8192);
+    height = std::clamp(height, 240, 8192);
 
     const int previous_width = g_capture_max_width.exchange(width);
     const int previous_height = g_capture_max_height.exchange(height);

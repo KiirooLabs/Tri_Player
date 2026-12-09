@@ -5,6 +5,13 @@
  * VR panel visibility, placement, controller pointing/input, and the VR-side
  * Browser and video-view interaction.
  *
+ * BROWSER PANEL RESIZE GRIPS
+ * ------------------------
+ * The Browser panel has controller-operated grips at both lower corners. Dragging
+ * a grip scales the physical quad and logical Browser layout up to eight times baseline
+ * in 12.5-percent increments. The framebuffer and browser capture remain capped at four
+ * times baseline. Controller hit testing uses the expanded logical canvas dimensions.
+ *
  * Notes:
  * - Rendering uses the application's OpenGL context and must follow the
  *   documented per-frame order relative to the desktop ImGui context.
@@ -28,6 +35,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 
 #include "imgui.h"
 #include "backends/imgui_impl_opengl3.h"
@@ -79,6 +92,10 @@ bool g_thumbstick_scroll_left_hand = false;
 float g_pending_scroll_delta = 0.0f;
 float g_smoothed_pointer_x = 0.0f;
 float g_smoothed_pointer_y = 0.0f;
+float g_last_raw_pointer_x = 0.0f;
+float g_last_raw_pointer_y = 0.0f;
+bool g_pointer_fast_motion_was_active = false;
+bool g_pointer_catchup_active = false;
 std::chrono::steady_clock::time_point g_last_input_poll = {};
 std::chrono::steady_clock::time_point g_last_render = {};
 std::chrono::steady_clock::time_point g_last_slow_log = {};
@@ -102,6 +119,21 @@ int g_browser_panel_positioning_hand = -1;
 float g_browser_positioning_depth_m = 1.8f;
 float g_browser_positioning_anchor_local[2] = {};
 
+constexpr float kBrowserResolutionMinScale = 1.0f;
+constexpr float kBrowserPanelMaxScale = 8.0f;
+constexpr float kBrowserFramebufferMaxScale = 4.0f;
+constexpr float kBrowserResolutionStep = 0.125f;
+constexpr float kBrowserResolutionDragDistanceMeters = 0.12f;
+constexpr float kBrowserResolutionHandleRadius = 58.0f;
+float g_browser_resolution_scale = 1.0f;
+bool g_browser_resolution_dragging = false;
+int g_browser_resolution_drag_hand = -1;
+int g_browser_resolution_drag_corner = 0;
+float g_browser_resolution_drag_start_local_x = 0.0f;
+float g_browser_resolution_drag_start_local_y = 0.0f;
+float g_browser_resolution_drag_start_scale = 1.0f;
+int g_browser_resolution_hover_corner = 0;
+
 bool g_active_pose_is_browser = false;
 bool g_menu_panel_pose_saved = false;
 bool g_browser_panel_pose_saved = false;
@@ -111,6 +143,45 @@ float g_browser_panel_position[3] = {};
 float g_browser_panel_orientation[4] = {0.0f, 0.0f, 0.0f, 1.0f};
 bool g_drag_head_reference_valid = false;
 float g_drag_head_inverse_orientation[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+
+float panel_world_scale()
+{
+
+    if (!g_active_pose_is_browser)
+        return 1.0f;
+
+    return g_browser_resolution_scale;
+}
+
+float panel_canvas_scale()
+{
+
+    return g_active_pose_is_browser ? g_browser_resolution_scale : 1.0f;
+}
+
+float panel_world_width_m()
+{
+
+    return kPanelWidthM * panel_world_scale();
+}
+
+float panel_world_height_m()
+{
+
+    return kPanelHeightM * panel_world_scale();
+}
+
+float panel_canvas_width_px()
+{
+
+    return static_cast<float>(kPanelWidthPx) * panel_canvas_scale();
+}
+
+float panel_canvas_height_px()
+{
+
+    return static_cast<float>(kPanelHeightPx) * panel_canvas_scale();
+}
 
 float dot3(const float a[3], const float b[3])
 {
@@ -174,7 +245,23 @@ bool browser_panel_position_handle(float pixel_x, float pixel_y)
 {
 
     return pixel_y >= 8.0f && pixel_y <= 88.0f &&
-           pixel_x >= 18.0f && pixel_x < static_cast<float>(kPanelWidthPx - 340);
+           pixel_x >= 18.0f && pixel_x < panel_canvas_width_px() - 340.0f;
+}
+
+int browser_resolution_handle(float pixel_x, float pixel_y)
+{
+
+    const float handle_y = panel_canvas_height_px() - 50.0f;
+    const float left_dx = pixel_x - 50.0f;
+    const float right_dx = pixel_x - (panel_canvas_width_px() - 50.0f);
+    const float dy = pixel_y - handle_y;
+    const float radius_squared = kBrowserResolutionHandleRadius * kBrowserResolutionHandleRadius;
+
+    if (left_dx * left_dx + dy * dy <= radius_squared)
+        return -1;
+    if (right_dx * right_dx + dy * dy <= radius_squared)
+        return 1;
+    return 0;
 }
 
 void begin_browser_panel_positioning(int hand_index, const VrControllerInputState& hand,
@@ -211,9 +298,9 @@ void begin_browser_panel_positioning(int hand_index, const VrControllerInputStat
         ray_plane_depth > 0.25f ? ray_plane_depth : euclidean_depth, 0.65f, 4.0f);
 
     g_browser_positioning_anchor_local[0] =
-        (pixel_x / static_cast<float>(kPanelWidthPx) - 0.5f) * kPanelWidthM;
+        (pixel_x / panel_canvas_width_px() - 0.5f) * panel_world_width_m();
     g_browser_positioning_anchor_local[1] =
-        (0.5f - pixel_y / static_cast<float>(kPanelHeightPx)) * kPanelHeightM;
+        (0.5f - pixel_y / panel_canvas_height_px()) * panel_world_height_m();
 
     g_browser_panel_positioning = true;
     g_browser_panel_positioning_hand = hand_index;
@@ -367,7 +454,7 @@ void switch_active_panel_pose(bool browser_page_active)
 }
 
 bool ray_to_panel(const VrControllerInputState& hand, float* pixel_x, float* pixel_y,
-                  bool clamp_to_panel_bounds = false)
+                  bool clamp_to_panel_bounds = false, bool allow_outside_panel = false)
 {
 
     if (!hand.aim_pose_valid || !pixel_x || !pixel_y)
@@ -401,8 +488,13 @@ bool ray_to_panel(const VrControllerInputState& hand, float* pixel_x, float* pix
     };
 
     const float distance = dot3(to_panel, panel_normal) / denominator;
-    
-    if (distance <= 0.0f || distance > 5.0f)
+    const float panel_width_m = panel_world_width_m();
+    const float panel_height_m = panel_world_height_m();
+    const float maximum_ray_distance = g_active_pose_is_browser
+        ? 5.0f + 0.5f * std::sqrt(panel_width_m * panel_width_m + panel_height_m * panel_height_m)
+        : 5.0f;
+
+    if (distance <= 0.0f || distance > maximum_ray_distance)
     {
 
         return false;
@@ -425,22 +517,68 @@ bool ray_to_panel(const VrControllerInputState& hand, float* pixel_x, float* pix
     };
     float local_hit[3] = {};
     rotate_vector(inverse_orientation, world_offset, local_hit);
-    if (!clamp_to_panel_bounds &&
-        (std::fabs(local_hit[0]) > kPanelWidthM * 0.5f ||
-         std::fabs(local_hit[1]) > kPanelHeightM * 0.5f))
+    if (!clamp_to_panel_bounds && !allow_outside_panel &&
+        (std::fabs(local_hit[0]) > panel_width_m * 0.5f ||
+         std::fabs(local_hit[1]) > panel_height_m * 0.5f))
     {
         return false;
     }
 
     const float local_x = clamp_to_panel_bounds
-        ? std::clamp(local_hit[0], -kPanelWidthM * 0.5f, kPanelWidthM * 0.5f)
+        ? std::clamp(local_hit[0], -panel_width_m * 0.5f, panel_width_m * 0.5f)
         : local_hit[0];
     const float local_y = clamp_to_panel_bounds
-        ? std::clamp(local_hit[1], -kPanelHeightM * 0.5f, kPanelHeightM * 0.5f)
+        ? std::clamp(local_hit[1], -panel_height_m * 0.5f, panel_height_m * 0.5f)
         : local_hit[1];
-    *pixel_x = (local_x / kPanelWidthM + 0.5f) * kPanelWidthPx;
-    *pixel_y = (0.5f - local_y / kPanelHeightM) * kPanelHeightPx;
+    *pixel_x = (local_x / panel_width_m + 0.5f) * panel_canvas_width_px();
+    *pixel_y = (0.5f - local_y / panel_height_m) * panel_canvas_height_px();
     return true;
+}
+
+void end_browser_resolution_resize(void)
+{
+
+    if (g_browser_resolution_dragging)
+    {
+
+        app_log("vr_ui", "Browser panel resize ended at %.2fx", g_browser_resolution_scale);
+        g_suppress_panel_trigger_until_release = true;
+    }
+    g_browser_resolution_dragging = false;
+    g_browser_resolution_drag_hand = -1;
+    g_browser_resolution_drag_corner = 0;
+}
+
+void draw_browser_resolution_handles(void)
+{
+
+    if (g_browser_resolution_hover_corner == 0 && !g_browser_resolution_dragging)
+        return;
+
+    ImDrawList* draw = ImGui::GetForegroundDrawList();
+    const ImVec2 left_center(50.0f, panel_canvas_height_px() - 50.0f);
+    const ImVec2 right_center(panel_canvas_width_px() - 50.0f,
+                              panel_canvas_height_px() - 50.0f);
+
+    const bool left_active = g_browser_resolution_hover_corner == -1 ||
+        (g_browser_resolution_dragging && g_browser_resolution_drag_corner == -1);
+    const bool right_active = g_browser_resolution_hover_corner == 1 ||
+        (g_browser_resolution_dragging && g_browser_resolution_drag_corner == 1);
+
+    if (left_active)
+    {
+
+        draw->AddCircleFilled(left_center, 34.0f, IM_COL32(35, 135, 255, 78), 32);
+        draw->AddCircle(left_center, 34.0f, IM_COL32(105, 190, 255, 225), 32, 2.5f);
+        draw->AddCircleFilled(left_center, 5.0f, IM_COL32(170, 220, 255, 235), 16);
+    }
+    if (right_active)
+    {
+
+        draw->AddCircleFilled(right_center, 34.0f, IM_COL32(35, 135, 255, 78), 32);
+        draw->AddCircle(right_center, 34.0f, IM_COL32(105, 190, 255, 225), 32, 2.5f);
+        draw->AddCircleFilled(right_center, 5.0f, IM_COL32(170, 220, 255, 235), 16);
+    }
 }
 
 float wrap_degrees(float value)
@@ -1093,12 +1231,20 @@ void vr_ui_render(void)
 
     const bool ar_sampling_mode = ui_vr_ar_color_sampling_active();
     browser_view_set_capture_visible(g_panel_visible && browser_page_active && browser_view_is_open());
-    if (!browser_page_active) end_browser_panel_positioning();
+    if (!browser_page_active)
+    {
+
+        end_browser_panel_positioning();
+        end_browser_resolution_resize();
+        g_browser_resolution_hover_corner = 0;
+    }
     if (ar_sampling_mode)
     {
 
         end_video_view_drag();
         end_browser_panel_positioning();
+        end_browser_resolution_resize();
+        g_browser_resolution_hover_corner = 0;
         float head_position[3] = {};
         float head_orientation[4] = {0.0f, 0.0f, 0.0f, 1.0f};
         const bool head_pose_valid = vr_session_get_head_pose(head_position, head_orientation);
@@ -1294,7 +1440,12 @@ void vr_ui_render(void)
         g_suppress_panel_trigger_until_release = true;
     }
 
-    if (g_browser_pointer_drag_captured)
+    if (g_browser_resolution_dragging)
+    {
+
+        g_active_left_hand = (g_browser_resolution_drag_hand == 0);
+    }
+    else if (g_browser_pointer_drag_captured)
     {
 
         g_active_left_hand = (g_browser_pointer_drag_hand == 0);
@@ -1317,7 +1468,99 @@ void vr_ui_render(void)
     const VrControllerInputState* active_hand = g_active_left_hand ? &input.left : &input.right;
     bool active_pressed_edge = active_hand_index == 0 ? left_pressed_edge : right_pressed_edge;
 
+    g_browser_resolution_hover_corner = browser_page_active && g_panel_visible && !ar_sampling_mode &&
+        !g_browser_panel_positioning && !g_browser_pointer_drag_captured && pointer_hit
+        ? browser_resolution_handle(raw_pointer_x, raw_pointer_y) : 0;
+
     if (browser_page_active && g_panel_visible && !ar_sampling_mode &&
+        !g_browser_panel_positioning && !g_browser_pointer_drag_captured && !g_browser_resolution_dragging &&
+        pointer_hit && active_pressed_edge && active_hand->trigger_down &&
+        g_browser_resolution_hover_corner != 0)
+    {
+
+        g_browser_resolution_dragging = true;
+        g_browser_resolution_drag_hand = active_hand_index;
+        g_browser_resolution_drag_corner = g_browser_resolution_hover_corner;
+        g_browser_resolution_drag_start_local_x =
+            (raw_pointer_x / panel_canvas_width_px() - 0.5f) * panel_world_width_m();
+        g_browser_resolution_drag_start_local_y =
+            (0.5f - raw_pointer_y / panel_canvas_height_px()) * panel_world_height_m();
+        g_browser_resolution_drag_start_scale = g_browser_resolution_scale;
+        g_suppress_panel_trigger_until_release = true;
+        app_log("vr_ui", "Browser panel resize started (%s corner, %.2fx)",
+                g_browser_resolution_drag_corner < 0 ? "left" : "right",
+                g_browser_resolution_scale);
+    }
+
+    if (g_browser_resolution_dragging)
+    {
+
+        active_hand_index = g_browser_resolution_drag_hand;
+        active_hand = active_hand_index == 0 ? &input.left : &input.right;
+        active_pressed_edge = active_hand_index == 0 ? left_pressed_edge : right_pressed_edge;
+
+        if (!active_hand->trigger_down || !browser_page_active || !g_panel_visible || ar_sampling_mode)
+        {
+
+            end_browser_resolution_resize();
+            g_suppress_panel_trigger_until_release = true;
+        }
+        else
+        {
+
+            float resize_x = raw_pointer_x;
+            float resize_y = raw_pointer_y;
+            if (ray_to_panel(*active_hand, &resize_x, &resize_y, false, true))
+            {
+
+                const float resize_local_x =
+                    (resize_x / panel_canvas_width_px() - 0.5f) * panel_world_width_m();
+                const float resize_local_y =
+                    (0.5f - resize_y / panel_canvas_height_px()) * panel_world_height_m();
+                const float outward_x = (resize_local_x - g_browser_resolution_drag_start_local_x) *
+                    static_cast<float>(g_browser_resolution_drag_corner);
+                const float outward_y = g_browser_resolution_drag_start_local_y - resize_local_y;
+                const float outward_distance = (outward_x + outward_y) * 0.70710678f;
+                const float requested_scale = std::clamp(
+                    g_browser_resolution_drag_start_scale + outward_distance / kBrowserResolutionDragDistanceMeters,
+                    kBrowserResolutionMinScale, kBrowserPanelMaxScale);
+                const float stepped_scale = std::clamp(
+                    std::round(requested_scale / kBrowserResolutionStep) * kBrowserResolutionStep,
+                    kBrowserResolutionMinScale, kBrowserPanelMaxScale);
+                const float previous_canvas_width = panel_canvas_width_px();
+                const float previous_canvas_height = panel_canvas_height_px();
+
+                if (std::fabs(stepped_scale - g_browser_resolution_scale) >= 0.001f)
+                {
+
+                    g_browser_resolution_scale = stepped_scale;
+                    app_log("vr_ui", "Browser VR panel scale set to %.2fx (framebuffer %dx%d)",
+                            g_browser_resolution_scale,
+                            static_cast<int>(std::lround(kPanelWidthPx *
+                                std::min(g_browser_resolution_scale, kBrowserFramebufferMaxScale))),
+                            static_cast<int>(std::lround(kPanelHeightPx *
+                                std::min(g_browser_resolution_scale, kBrowserFramebufferMaxScale))));
+                }
+                float updated_pointer_x = resize_x;
+                float updated_pointer_y = resize_y;
+                if (ray_to_panel(*active_hand, &updated_pointer_x, &updated_pointer_y, false, true))
+                {
+
+                    raw_pointer_x = updated_pointer_x;
+                    raw_pointer_y = updated_pointer_y;
+                }
+                else
+                {
+
+                    raw_pointer_x = resize_x / previous_canvas_width * panel_canvas_width_px();
+                    raw_pointer_y = resize_y / previous_canvas_height * panel_canvas_height_px();
+                }
+                pointer_hit = true;
+            }
+        }
+    }
+
+    if (browser_page_active && g_panel_visible && !ar_sampling_mode && !g_browser_resolution_dragging &&
         !g_browser_panel_positioning && pointer_hit && active_pressed_edge && active_hand->trigger_down &&
         browser_panel_position_handle(raw_pointer_x, raw_pointer_y))
     {
@@ -1326,7 +1569,7 @@ void vr_ui_render(void)
         g_suppress_panel_trigger_until_release = true;
     }
 
-    if (g_browser_panel_positioning)
+    if (g_browser_panel_positioning && !g_browser_resolution_dragging)
     {
 
         const VrControllerInputState& placement_hand =
@@ -1352,7 +1595,7 @@ void vr_ui_render(void)
     if (!input.left.trigger_down && !input.right.trigger_down)
         g_suppress_panel_trigger_until_release = false;
 
-    if (browser_page_active && g_panel_visible && !ar_sampling_mode &&
+    if (browser_page_active && g_panel_visible && !ar_sampling_mode && !g_browser_resolution_dragging &&
         !g_browser_panel_positioning && !g_suppress_panel_trigger_until_release &&
         !g_browser_pointer_drag_captured && pointer_hit && active_pressed_edge &&
         active_hand->trigger_down)
@@ -1395,25 +1638,57 @@ void vr_ui_render(void)
     {
 
         g_pointer_filter_initialized = false;
+        g_pointer_fast_motion_was_active = false;
+        g_pointer_catchup_active = false;
     }
     else if (!g_pointer_filter_initialized || hand_changed)
     {
 
         g_smoothed_pointer_x = raw_pointer_x;
         g_smoothed_pointer_y = raw_pointer_y;
+        g_last_raw_pointer_x = raw_pointer_x;
+        g_last_raw_pointer_y = raw_pointer_y;
+        g_pointer_fast_motion_was_active = false;
+        g_pointer_catchup_active = false;
         g_pointer_filter_initialized = true;
     }
     else
     {
 
+        const float raw_dx = raw_pointer_x - g_last_raw_pointer_x;
+        const float raw_dy = raw_pointer_y - g_last_raw_pointer_y;
+        const float raw_motion_distance = std::sqrt(raw_dx * raw_dx + raw_dy * raw_dy);
+        const bool fast_motion_active = raw_motion_distance >= 180.0f * static_cast<float>(input_dt);
+        g_last_raw_pointer_x = raw_pointer_x;
+        g_last_raw_pointer_y = raw_pointer_y;
+
+        if (fast_motion_active)
+        {
+
+            g_pointer_fast_motion_was_active = true;
+            g_pointer_catchup_active = false;
+        }
+        else if (g_pointer_fast_motion_was_active)
+        {
+
+            g_pointer_fast_motion_was_active = false;
+            g_pointer_catchup_active = true;
+        }
+
         const float dx = raw_pointer_x - g_smoothed_pointer_x;
         const float dy = raw_pointer_y - g_smoothed_pointer_y;
         const float distance = std::sqrt(dx * dx + dy * dy);
 
+        if (g_pointer_catchup_active && distance <= 2.0f)
+        {
+
+            g_pointer_catchup_active = false;
+        }
+
         if (distance >= 0.45f)
         {
 
-            const float time_constant = distance >= 24.0f ? 0.004f : 0.012f;
+            const float time_constant = g_pointer_catchup_active ? 0.004f : 0.030f;
             const float alpha = 1.0f - std::exp(-static_cast<float>(input_dt) / time_constant);
             g_smoothed_pointer_x += dx * alpha;
             g_smoothed_pointer_y += dy * alpha;
@@ -1422,7 +1697,8 @@ void vr_ui_render(void)
     const float pointer_x = g_smoothed_pointer_x;
     const float pointer_y = g_smoothed_pointer_y;
     const bool mouse_down = g_panel_visible && pointer_hit && active_hand->trigger_down &&
-                            !g_suppress_panel_trigger_until_release && !g_browser_panel_positioning;
+                            !g_suppress_panel_trigger_until_release && !g_browser_panel_positioning &&
+                            !g_browser_resolution_dragging;
 
     if (g_panel_visible && pointer_hit)
     {
@@ -1455,7 +1731,8 @@ void vr_ui_render(void)
     const float raw_scroll = active_hand->thumbstick_y;
     const float raw_scroll_magnitude = std::fabs(raw_scroll);
     const bool scroll_active = g_panel_visible && pointer_hit && !g_browser_panel_positioning &&
-                               !g_browser_pointer_drag_captured && std::isfinite(raw_scroll) &&
+                               !g_browser_pointer_drag_captured && !g_browser_resolution_dragging &&
+                               std::isfinite(raw_scroll) &&
                                raw_scroll_magnitude > kScrollDeadzone;
     if (scroll_active)
     {
@@ -1486,7 +1763,7 @@ void vr_ui_render(void)
     g_thumbstick_scroll_left_hand = g_active_left_hand;
 
     vr_session_set_panel(g_panel_visible, g_panel_position, g_panel_orientation,
-                         kPanelWidthM, kPanelHeightM);
+                         panel_world_width_m(), panel_world_height_m());
     if (!g_panel_visible)
     {
 
@@ -1510,8 +1787,15 @@ void vr_ui_render(void)
     if (dt > 0.25) dt = 0.25;
     
     io.DeltaTime = static_cast<float>(dt);
-    io.DisplaySize = ImVec2(static_cast<float>(kPanelWidthPx), static_cast<float>(kPanelHeightPx));
-    io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
+    const float panel_layout_scale = browser_page_active ? g_browser_resolution_scale : 1.0f;
+    const float panel_resolution_scale = 1.0f;
+    const float panel_framebuffer_scale = panel_resolution_scale / panel_layout_scale;
+    const int panel_render_width = static_cast<int>(std::lround(kPanelWidthPx * panel_resolution_scale));
+    const int panel_render_height = static_cast<int>(std::lround(kPanelHeightPx * panel_resolution_scale));
+    const float panel_display_width = static_cast<float>(kPanelWidthPx) * panel_layout_scale;
+    const float panel_display_height = static_cast<float>(kPanelHeightPx) * panel_layout_scale;
+    io.DisplaySize = ImVec2(panel_display_width, panel_display_height);
+    io.DisplayFramebufferScale = ImVec2(panel_framebuffer_scale, panel_framebuffer_scale);
 
     if (std::fabs(g_pending_scroll_delta) > 0.0001f)
     {
@@ -1523,7 +1807,7 @@ void vr_ui_render(void)
 
     ImGui_ImplOpenGL3_NewFrame();
     ImGui::NewFrame();
-    ui_vr_panel_draw(static_cast<float>(kPanelWidthPx), static_cast<float>(kPanelHeightPx));
+    ui_vr_panel_draw(panel_display_width, panel_display_height);
     
     if (ui_vr_panel_consume_play_request())
     {
@@ -1532,10 +1816,16 @@ void vr_ui_render(void)
 
         resume_video_after_hidden_menu();
         vr_session_set_panel(false, g_panel_position, g_panel_orientation,
-                             kPanelWidthM, kPanelHeightM);
+                             panel_world_width_m(), panel_world_height_m());
         app_log("vr_ui", "Play selected; video resumed and VR panel hidden");
     }
     
+    if (browser_page_active && g_panel_visible)
+    {
+
+        draw_browser_resolution_handles();
+    }
+
     if (pointer_hit)
     {
 
@@ -1547,7 +1837,7 @@ void vr_ui_render(void)
 
     ImGui::Render();
 
-    if (vr_session_panel_begin(kPanelWidthPx, kPanelHeightPx))
+    if (vr_session_panel_begin(panel_render_width, panel_render_height))
     {
 
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
@@ -1558,8 +1848,9 @@ void vr_ui_render(void)
         {
 
             g_logged_active = true;
-            app_log("vr_ui", "VR panel active: %dx%d px, %.2fx%.3f m at (%.2f, %.2f, %.2f)",
-                    kPanelWidthPx, kPanelHeightPx, kPanelWidthM, kPanelHeightM,
+            app_log("vr_ui", "VR panel active: %dx%d px at %.2fx framebuffer scale, %.2fx%.3f m at (%.2f, %.2f, %.2f)",
+                    panel_render_width, panel_render_height, panel_resolution_scale,
+                    panel_world_width_m(), panel_world_height_m(),
                     g_panel_position[0], g_panel_position[1], g_panel_position[2]);
         }
     }
@@ -1607,6 +1898,8 @@ void vr_ui_shutdown(void)
     g_session_was_running = false;
     g_panel_pose_initialized = false;
     end_browser_panel_positioning();
+    end_browser_resolution_resize();
+    g_browser_resolution_hover_corner = 0;
     g_active_pose_is_browser = false;
     g_menu_panel_pose_saved = false;
     g_browser_panel_pose_saved = false;
