@@ -128,7 +128,6 @@ add_executable(Tri_Player
     src/ui/ui_desktop.cpp
     src/ui/devices_window.cpp
     src/browser/browser_view.cpp
-    src/browser/steamvr_keyboard_client.cpp
     src/browser/browser_capture.cpp
     src/browser/browser_wgc_capture.cpp
     src/browser/chrome_launcher.cpp
@@ -212,76 +211,3 @@ set_target_properties(Tri_Player PROPERTIES
     OUTPUT_NAME "Tri_Player"
     VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
 )
-
-# The SteamVR virtual keyboard is isolated in a small OpenVR companion process.
-# Tri_Player remains OpenXR-only; this avoids initializing OpenVR and
-# OpenXR in the same process (which SteamVR does not support).
-if(WIN32)
-    FetchContent_Declare(
-        openvr_sdk
-        GIT_REPOSITORY https://github.com/ValveSoftware/openvr.git
-        GIT_TAG v2.15.6
-        GIT_SHALLOW TRUE
-    )
-    FetchContent_GetProperties(openvr_sdk)
-    if(NOT openvr_sdk_POPULATED)
-        cmake_policy(PUSH)
-        if(POLICY CMP0169)
-            cmake_policy(SET CMP0169 OLD)
-        endif()
-        FetchContent_Populate(openvr_sdk)
-        cmake_policy(POP)
-    endif()
-
-    # Build Valve's small public OpenVR client library as a static dependency.
-    # The library itself connects to the installed SteamVR runtime at launch.
-    add_library(tp_openvr_client STATIC
-        ${openvr_sdk_SOURCE_DIR}/src/openvr_api_public.cpp
-        ${openvr_sdk_SOURCE_DIR}/src/jsoncpp.cpp
-        ${openvr_sdk_SOURCE_DIR}/src/vrcore/dirtools_public.cpp
-        ${openvr_sdk_SOURCE_DIR}/src/vrcore/envvartools_public.cpp
-        ${openvr_sdk_SOURCE_DIR}/src/vrcore/pathtools_public.cpp
-        ${openvr_sdk_SOURCE_DIR}/src/vrcore/sharedlibtools_public.cpp
-        ${openvr_sdk_SOURCE_DIR}/src/vrcore/hmderrors_public.cpp
-        ${openvr_sdk_SOURCE_DIR}/src/vrcore/vrpathregistry_public.cpp
-        ${openvr_sdk_SOURCE_DIR}/src/vrcore/strtools_public.cpp
-    )
-    target_include_directories(tp_openvr_client PUBLIC
-        ${openvr_sdk_SOURCE_DIR}/headers
-        PRIVATE
-        ${openvr_sdk_SOURCE_DIR}/src
-        ${openvr_sdk_SOURCE_DIR}/src/vrcore
-    )
-    target_compile_definitions(tp_openvr_client
-        PUBLIC OPENVR_BUILD_STATIC
-        PRIVATE VR_API_PUBLIC VRCORE_NO_PLATFORM
-    )
-    if(CMAKE_SIZEOF_VOID_P EQUAL 8)
-        target_compile_definitions(tp_openvr_client PRIVATE WIN64)
-    else()
-        message(FATAL_ERROR "The SteamVR keyboard helper requires a 64-bit Windows build.")
-    endif()
-
-    add_executable(Tri_Player_SteamVR_Keyboard
-        src/browser/steamvr_keyboard_helper.cpp
-    )
-    target_include_directories(Tri_Player_SteamVR_Keyboard PRIVATE
-        ${openvr_sdk_SOURCE_DIR}/headers
-    )
-    target_compile_definitions(Tri_Player_SteamVR_Keyboard PRIVATE
-        WIN32_LEAN_AND_MEAN NOMINMAX OPENVR_BUILD_STATIC
-    )
-    target_link_libraries(Tri_Player_SteamVR_Keyboard PRIVATE tp_openvr_client)
-    set_target_properties(Tri_Player_SteamVR_Keyboard PROPERTIES
-        VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-    )
-
-    # Put the helper beside Tri_Player.exe for runtime discovery.
-    add_dependencies(Tri_Player Tri_Player_SteamVR_Keyboard)
-    add_custom_command(TARGET Tri_Player POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "$<TARGET_FILE:Tri_Player_SteamVR_Keyboard>"
-            "$<TARGET_FILE_DIR:Tri_Player>/Tri_Player_SteamVR_Keyboard.exe"
-        VERBATIM
-    )
-endif()

@@ -3,7 +3,7 @@
  *
  * Draws and manages the Browser panel, including navigation, address entry,
  * page input, bookmarks, fullscreen behavior, and desktop/VR presentation.
- * Connects the UI to Chrome, CDP, frame capture, and the SteamVR keyboard.
+ * Connects the UI to Chrome, CDP, frame capture, and the in-app VR keyboard.
  *
  * Notes:
  * - This is the browser UI/coordinator; Chrome process management, CDP
@@ -14,12 +14,11 @@
  * - Toolbar scaling is presentation-only and does not increase the OpenXR framebuffer resolution.
  */
 #include "browser/browser_view.h"
+#include "browser/vr_keyboard_layout.h"
 
 #include "browser/chrome_launcher.h"
 #include "browser/cdp_client.h"
 #include "browser/browser_capture.h"
-#include "browser/steamvr_keyboard_client.h"
-#include "media/vr_session.h"
 #include "net/buttplug_server.h"
 #include "core/log.h"
 #include "imgui_internal.h"
@@ -61,25 +60,35 @@ namespace
 
     CdpFocusedEditableField g_focused_editable_query_result;
 
-    bool g_web_keyboard_target_active = false;
-    bool g_web_keyboard_target_multiline = false;
-    bool g_web_keyboard_target_password = false;
-
     std::string g_connection_status = "Chrome has not been started yet.";
     std::string g_current_url = "about:blank";
     std::string g_current_title;
 
+    std::string current_url_copy(void);
+
     char g_address_buffer[2048] = "about:blank";
     bool g_address_initialized = false;
-    bool g_keyboard_address_text_pending = false;
+    bool g_keyboard_address_submit_pending = false;
+    bool g_keyboard_address_navigation_pending = false;
+    bool g_vr_keyboard_address_editing = false;
     std::string g_keyboard_address_original_url;
     bool g_suppress_ctrl_l_until_release = false;
     bool g_suppress_ctrl_v_until_release = false;
     bool g_mouse_captured[3] = {false, false, false};
 
     bool g_address_pointer_captured = false;
-    bool g_address_keyboard_selection_active = false;
-    bool g_address_input_buffer_needs_reload = false;
+    bool g_vr_keyboard_active = false;
+    bool g_vr_keyboard_address_target = false;
+    bool g_vr_keyboard_multiline = false;
+    bool g_vr_keyboard_password = false;
+    bool g_vr_keyboard_shift = false;
+    bool g_vr_keyboard_symbols = false;
+    std::string g_vr_keyboard_text;
+    size_t g_vr_keyboard_caret = 0;
+    size_t g_vr_keyboard_selection_start = 0;
+    size_t g_vr_keyboard_selection_end = 0;
+    float g_vr_keyboard_backspace_hold_seconds = 0.0f;
+    float g_vr_keyboard_backspace_repeat_seconds = 0.0f;
 
     float g_last_mouse_x = -1.0f;
     float g_last_mouse_y = -1.0f;
@@ -383,10 +392,6 @@ namespace
     void queue_focused_editable_query(void)
     {
 
-        g_web_keyboard_target_active = false;
-        g_web_keyboard_target_multiline = false;
-        g_web_keyboard_target_password = false;
-
         const std::uint64_t sequence = g_focused_editable_query_sequence.fetch_add(1) + 1;
         {
 
@@ -415,6 +420,166 @@ namespace
         }
     }
 
+    size_t utf8_boundary_before(const std::string& text, size_t offset)
+    {
+
+        offset = std::min(offset, text.size());
+        while (offset > 0 && offset < text.size() &&
+               (static_cast<unsigned char>(text[offset]) & 0xc0u) == 0x80u)
+            --offset;
+        return offset;
+    }
+
+    void begin_vr_keyboard(bool address_target, const std::string& initial_text,
+                           bool multiline, bool password, uint32_t selection_start,
+                           uint32_t selection_end)
+    {
+
+        g_vr_keyboard_backspace_hold_seconds = 0.0f;
+        g_vr_keyboard_backspace_repeat_seconds = 0.0f;
+        g_vr_keyboard_active = true;
+        g_vr_keyboard_address_target = address_target;
+        g_vr_keyboard_multiline = multiline;
+        g_vr_keyboard_password = password;
+        g_vr_keyboard_shift = false;
+        g_vr_keyboard_symbols = false;
+        g_vr_keyboard_text = password ? std::string{} : initial_text.substr(0, 4096);
+        g_vr_keyboard_selection_start = utf8_boundary_before(
+            g_vr_keyboard_text, password ? 0u : selection_start);
+        g_vr_keyboard_selection_end = utf8_boundary_before(
+            g_vr_keyboard_text, password ? 0u : selection_end);
+        if (g_vr_keyboard_selection_start > g_vr_keyboard_selection_end)
+            std::swap(g_vr_keyboard_selection_start, g_vr_keyboard_selection_end);
+        g_vr_keyboard_caret = g_vr_keyboard_selection_end;
+        g_vr_keyboard_address_editing = address_target;
+        g_page_input_focus.store(false);
+        if (!address_target)
+            cdp_client_restore_focused_editable_selection();
+    }
+
+    void publish_vr_keyboard_live_text(void)
+    {
+
+        if (!g_vr_keyboard_active)
+            return;
+
+        if (g_vr_keyboard_address_target)
+        {
+
+            strncpy_s(g_address_buffer, sizeof(g_address_buffer),
+                      g_vr_keyboard_text.c_str(), _TRUNCATE);
+            g_address_initialized = true;
+            g_vr_keyboard_address_editing = true;
+        }
+        else
+        {
+
+            cdp_client_update_focused_editable(
+                g_vr_keyboard_text, static_cast<uint32_t>(g_vr_keyboard_caret), false);
+        }
+    }
+
+    void insert_vr_keyboard_text(const std::string& value)
+    {
+
+        if (value.empty())
+            return;
+
+        const size_t start = std::min(g_vr_keyboard_selection_start, g_vr_keyboard_text.size());
+        const size_t end = std::min(g_vr_keyboard_selection_end, g_vr_keyboard_text.size());
+        const size_t retained_size = g_vr_keyboard_text.size() - (end - start);
+        if (retained_size + value.size() > 4096)
+            return;
+
+        g_vr_keyboard_text.replace(start, end - start, value);
+        g_vr_keyboard_caret = start + value.size();
+        g_vr_keyboard_selection_start = g_vr_keyboard_caret;
+        g_vr_keyboard_selection_end = g_vr_keyboard_caret;
+        g_vr_keyboard_shift = false;
+        publish_vr_keyboard_live_text();
+    }
+
+    void backspace_vr_keyboard_text(void)
+    {
+
+        const std::string previous_text = g_vr_keyboard_text;
+        if (g_vr_keyboard_selection_start != g_vr_keyboard_selection_end)
+        {
+
+            const size_t start = std::min(g_vr_keyboard_selection_start, g_vr_keyboard_text.size());
+            const size_t end = std::min(g_vr_keyboard_selection_end, g_vr_keyboard_text.size());
+            g_vr_keyboard_text.erase(start, end - start);
+            g_vr_keyboard_caret = start;
+        }
+        else if (g_vr_keyboard_caret > 0)
+        {
+
+            size_t start = g_vr_keyboard_caret - 1;
+            while (start > 0 &&
+                   (static_cast<unsigned char>(g_vr_keyboard_text[start]) & 0xc0u) == 0x80u)
+                --start;
+            g_vr_keyboard_text.erase(start, g_vr_keyboard_caret - start);
+            g_vr_keyboard_caret = start;
+        }
+
+        g_vr_keyboard_selection_start = g_vr_keyboard_caret;
+        g_vr_keyboard_selection_end = g_vr_keyboard_caret;
+        if (g_vr_keyboard_text != previous_text)
+            publish_vr_keyboard_live_text();
+    }
+
+    void finish_vr_keyboard(bool submit)
+    {
+
+        if (!g_vr_keyboard_active)
+            return;
+
+        if (submit && g_vr_keyboard_address_target)
+        {
+
+            strncpy_s(g_address_buffer, sizeof(g_address_buffer),
+                      g_vr_keyboard_text.c_str(), _TRUNCATE);
+            g_address_initialized = true;
+            g_keyboard_address_submit_pending = true;
+            g_keyboard_address_navigation_pending = true;
+            g_keyboard_address_original_url = current_url_copy();
+            set_local_status("VR keyboard text received. Sending it to the browser...");
+        }
+        else if (submit && !g_vr_keyboard_address_target)
+        {
+
+            cdp_client_update_focused_editable(
+                g_vr_keyboard_text, static_cast<uint32_t>(g_vr_keyboard_caret), true);
+            if (!g_vr_keyboard_multiline)
+                cdp_client_press_enter_on_focused_editable();
+            set_local_status(g_vr_keyboard_password
+                ? "Password field input completed."
+                : "Webpage text input completed.");
+        }
+        else
+        {
+
+            if (!g_vr_keyboard_address_target)
+                cdp_client_release_focused_editable_selection();
+            set_local_status("VR keyboard cancelled.");
+        }
+
+        g_vr_keyboard_active = false;
+        g_vr_keyboard_backspace_hold_seconds = 0.0f;
+        g_vr_keyboard_backspace_repeat_seconds = 0.0f;
+        g_vr_keyboard_address_target = false;
+        g_vr_keyboard_address_editing = false;
+        g_vr_keyboard_multiline = false;
+        g_vr_keyboard_password = false;
+        g_vr_keyboard_shift = false;
+        g_vr_keyboard_symbols = false;
+        g_vr_keyboard_text.clear();
+        g_vr_keyboard_caret = 0;
+        g_vr_keyboard_selection_start = 0;
+        g_vr_keyboard_selection_end = 0;
+        g_page_input_focus.store(false);
+    }
+
     void process_focused_editable_query(BrowserRenderSurface surface)
     {
 
@@ -430,20 +595,12 @@ namespace
 
             std::lock_guard<std::mutex> lock(g_focused_editable_query_mutex);
             if (!g_focused_editable_query_ready)
-            {
-
                 return;
-            }
 
             field = std::move(g_focused_editable_query_result);
-
             g_focused_editable_query_result = {};
             g_focused_editable_query_ready = false;
         }
-
-        g_web_keyboard_target_active = false;
-        g_web_keyboard_target_multiline = false;
-        g_web_keyboard_target_password = false;
 
         if (!field.editable)
         {
@@ -455,49 +612,22 @@ namespace
         if (field.value.size() > 4096)
         {
 
-            set_local_status("This webpage field is too long for the SteamVR keyboard (maximum 4096 bytes).");
+            set_local_status("This webpage field is too long for the VR keyboard (maximum 4096 bytes).");
             return;
         }
-
-        steamvr_keyboard::KeyboardAnchor keyboard_anchor{};
-
-        const bool have_browser_pose =
-            vr_session_get_panel_pose(keyboard_anchor.panel_position,
-                                    keyboard_anchor.panel_orientation_xyzw) &&
-            vr_session_get_head_pose(keyboard_anchor.head_position,
-                                    keyboard_anchor.head_orientation_xyzw);
-
-        keyboard_anchor.panel_scale = vr_session_get_panel_scale();
 
         app_log("browser", "VR editable field selected: %zu bytes, selection [%u, %u], %s%s",
                 field.value.size(), field.selection_start, field.selection_end,
                 field.password ? "password" : "text",
                 field.multiline ? ", multiline" : "");
 
-        const std::string initial_text = field.password ? std::string{} : field.value;
-        if (steamvr_keyboard::request(initial_text,
-                                    have_browser_pose ? &keyboard_anchor : nullptr,
-                                    field.multiline, field.password,
-                                    field.password ? 0u : field.selection_start,
-                                    field.password ? 0u : field.selection_end))
-        {
-
-            g_web_keyboard_target_active = true;
-            g_web_keyboard_target_multiline = field.multiline;
-            g_web_keyboard_target_password = field.password;
-            g_page_input_focus.store(false);
-
-            set_local_status(field.password
-                ? "Opening the SteamVR keyboard for a password field..."
-                : (field.multiline
-                    ? "Opening the SteamVR keyboard for a multiline webpage field..."
-                    : "Opening the SteamVR keyboard for a webpage text field..."));
-        }
-        else
-        {
-
-            set_local_status("The SteamVR keyboard request could not be queued for this webpage field.");
-        }
+        begin_vr_keyboard(false, field.value, field.multiline, field.password,
+                          field.selection_start, field.selection_end);
+        set_local_status(field.password
+            ? "VR keyboard ready for a password field."
+            : (field.multiline
+                ? "VR keyboard ready for a multiline webpage field."
+                : "VR keyboard ready for a webpage text field."));
     }
 
     void start_browser_session(void)
@@ -1143,12 +1273,14 @@ namespace
         if (g_mouse_captured[2]) buttons |= 4;
 
         if (mouse_valid &&
-            (std::fabs(mouse.x - g_last_mouse_x) >= 0.5f ||
+            (captured ||
+            std::fabs(mouse.x - g_last_mouse_x) >= 0.5f ||
             std::fabs(mouse.y - g_last_mouse_y) >= 0.5f))
         {
 
             cdp_client_dispatch_mouse_event("mouseMoved", page_x, page_y,
-                                            "none", buttons, 0, modifiers);
+                                            (buttons & 1) ? "left" : "none",
+                                            buttons, 0, modifiers);
 
             g_last_mouse_x = mouse.x;
             g_last_mouse_y = mouse.y;
@@ -1222,11 +1354,20 @@ void browser_view_open(void)
 
     invalidate_focused_editable_query();
     
-    g_web_keyboard_target_active = false;
-    g_web_keyboard_target_multiline = false;
-    g_web_keyboard_target_password = false;
-    g_keyboard_address_text_pending = false;
+    g_keyboard_address_submit_pending = false;
+    g_keyboard_address_navigation_pending = false;
+    g_vr_keyboard_address_editing = false;
     g_keyboard_address_original_url.clear();
+    g_vr_keyboard_active = false;
+    g_vr_keyboard_address_target = false;
+    g_vr_keyboard_multiline = false;
+    g_vr_keyboard_password = false;
+    g_vr_keyboard_shift = false;
+    g_vr_keyboard_symbols = false;
+    g_vr_keyboard_text.clear();
+    g_vr_keyboard_caret = 0;
+    g_vr_keyboard_selection_start = 0;
+    g_vr_keyboard_selection_end = 0;
     g_mouse_captured[0] = g_mouse_captured[1] = g_mouse_captured[2] = false;
     g_address_pointer_captured = false;
     g_last_mouse_x = g_last_mouse_y = -1.0f;
@@ -1257,16 +1398,26 @@ void browser_view_open_url(const std::string& url)
 void browser_view_close(void)
 {
 
+    cdp_client_release_focused_editable_selection();
     g_browser_open.store(false);
     g_page_input_focus.store(false);
 
     invalidate_focused_editable_query();
 
-    g_web_keyboard_target_active = false;
-    g_web_keyboard_target_multiline = false;
-    g_web_keyboard_target_password = false;
-    g_keyboard_address_text_pending = false;
+    g_keyboard_address_submit_pending = false;
+    g_keyboard_address_navigation_pending = false;
+    g_vr_keyboard_address_editing = false;
     g_keyboard_address_original_url.clear();
+    g_vr_keyboard_active = false;
+    g_vr_keyboard_address_target = false;
+    g_vr_keyboard_multiline = false;
+    g_vr_keyboard_password = false;
+    g_vr_keyboard_shift = false;
+    g_vr_keyboard_symbols = false;
+    g_vr_keyboard_text.clear();
+    g_vr_keyboard_caret = 0;
+    g_vr_keyboard_selection_start = 0;
+    g_vr_keyboard_selection_end = 0;
 
     g_mouse_captured[0] = g_mouse_captured[1] = g_mouse_captured[2] = false;
     g_address_pointer_captured = false;
@@ -1302,11 +1453,20 @@ void browser_view_shutdown(void)
 
     invalidate_focused_editable_query();
 
-    g_web_keyboard_target_active = false;
-    g_web_keyboard_target_multiline = false;
-    g_web_keyboard_target_password = false;
-    g_keyboard_address_text_pending = false;
+    g_keyboard_address_submit_pending = false;
+    g_keyboard_address_navigation_pending = false;
+    g_vr_keyboard_address_editing = false;
     g_keyboard_address_original_url.clear();
+    g_vr_keyboard_active = false;
+    g_vr_keyboard_address_target = false;
+    g_vr_keyboard_multiline = false;
+    g_vr_keyboard_password = false;
+    g_vr_keyboard_shift = false;
+    g_vr_keyboard_symbols = false;
+    g_vr_keyboard_text.clear();
+    g_vr_keyboard_caret = 0;
+    g_vr_keyboard_selection_start = 0;
+    g_vr_keyboard_selection_end = 0;
 
     g_mouse_captured[0] = g_mouse_captured[1] = g_mouse_captured[2] = false;
 
@@ -1318,7 +1478,6 @@ void browser_view_shutdown(void)
         g_pending_navigation.clear();
     }
 
-    steamvr_keyboard::shutdown();
 }
 
 void browser_view_notify_chrome_closed(void)
@@ -1328,7 +1487,21 @@ void browser_view_notify_chrome_closed(void)
     g_browser_open.store(false);
     g_page_fullscreen.store(false);
     g_screencast_requested.store(false);
+    g_keyboard_address_submit_pending = false;
+    g_keyboard_address_navigation_pending = false;
+    g_vr_keyboard_address_editing = false;
+    g_keyboard_address_original_url.clear();
 
+    g_vr_keyboard_active = false;
+    g_vr_keyboard_address_target = false;
+    g_vr_keyboard_multiline = false;
+    g_vr_keyboard_password = false;
+    g_vr_keyboard_shift = false;
+    g_vr_keyboard_symbols = false;
+    g_vr_keyboard_text.clear();
+    g_vr_keyboard_caret = 0;
+    g_vr_keyboard_selection_start = 0;
+    g_vr_keyboard_selection_end = 0;
     set_local_status("Chrome window closed. The Tri_Player Browser panel was closed too.");
 }
 
@@ -1336,6 +1509,211 @@ bool browser_view_is_open(void)
 {
 
     return g_browser_open.load();
+}
+
+bool browser_view_vr_keyboard_active(void)
+{
+
+    return g_vr_keyboard_active;
+}
+
+void browser_view_vr_keyboard_draw(float width, float height)
+{
+
+    if (!g_vr_keyboard_active)
+        return;
+
+    const float scale = std::max(1.0f, width / static_cast<float>(browser_vr_keyboard_layout::canvas_width_px));
+    const float keyboard_width = width * 0.96f;
+    const float keyboard_left = (width - keyboard_width) * 0.5f;
+    const float board_width = keyboard_width * 0.94f;
+    const float board_left = (keyboard_width - board_width) * 0.5f;
+    // Reference layout: 11 key-widths + 10 gaps span the board (10 letters + backspace),
+    // with the gap about 0.16 of a key width. Same gap is used horizontally and vertically.
+    constexpr float gap_ratio = 0.16f;
+    const float unit_width = board_width / (11.0f + 10.0f * gap_ratio);
+    const float key_gap = unit_width * gap_ratio;
+    const float key_height = 78.0f * scale;
+    // Anchor the key block just above the grab bar so all spare height goes to the top margin.
+    const float grab_top = height - 43.0f * scale;       // same position the grab bar is drawn at
+    const float grab_clearance = 10.0f * scale;           // gap between the bottom row and the grab bar
+    const float key_block_height = key_height * 4.0f + key_gap * 3.0f;
+    const float keyboard_y = std::max(20.0f * scale, grab_top - grab_clearance - key_block_height);
+
+    ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(width, height), ImGuiCond_Always);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(key_gap, key_gap));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(7.0f * scale, 8.0f * scale));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 1.5f * scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f * scale);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.035f, 0.045f, 0.070f, 0.88f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.16f, 0.20f, 0.29f, 0.97f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.25f, 0.32f, 0.44f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.55f, 0.61f, 0.72f, 0.48f));
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.91f, 0.93f, 0.97f, 0.98f));
+    ImGui::Begin("VRKeyboard", nullptr,
+        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
+        ImGuiWindowFlags_NoBackground);
+    ImGui::SetWindowFontScale(scale);
+
+    const ImVec2 window_pos = ImGui::GetWindowPos();
+    ImDrawList* draw_list = ImGui::GetWindowDrawList();
+    const ImVec2 board_min(window_pos.x + keyboard_left + board_left - 10.0f * scale,
+                           window_pos.y + keyboard_y - 14.0f * scale);
+    const ImVec2 board_max(window_pos.x + keyboard_left + board_left + board_width + 10.0f * scale,
+                           window_pos.y + height - 12.0f * scale);
+    draw_list->AddRectFilled(board_min, board_max, IM_COL32(5, 9, 16, 196), 20.0f * scale);
+    draw_list->AddRect(board_min, board_max, IM_COL32(150, 170, 198, 76), 20.0f * scale, 0, 1.0f * scale);
+
+    const auto draw_key = [&](const std::string& label, const std::string& value,
+                              float key_width, bool same_line, bool highlighted = false)
+    {
+
+        if (same_line)
+            ImGui::SameLine(0.0f, key_gap);
+        if (highlighted)
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.10f, 0.13f, 0.19f, 0.94f));
+        if (ImGui::Button(label.c_str(), ImVec2(key_width, key_height)))
+            insert_vr_keyboard_text(value);
+        if (highlighted)
+            ImGui::PopStyleColor();
+    };
+
+    ImGui::SetCursorPos(ImVec2(keyboard_left + board_left, keyboard_y));
+    const char* top_row = g_vr_keyboard_symbols ? "!@#$%^&*()" : "qwertzuiop";
+    for (int i = 0; i < 10; ++i)
+    {
+
+        char value = top_row[i];
+        if (!g_vr_keyboard_symbols && g_vr_keyboard_shift)
+            value = static_cast<char>(value - 'a' + 'A');
+        const std::string key(1, value);
+        draw_key(key, key, unit_width, i != 0);
+    }
+
+    // Backspace: same width as a letter key, fills the right end of the top row.
+    // Fires on press, then repeats while held.
+    ImGui::SameLine(0.0f, key_gap);
+    ImGui::Button("back##vr_backspace", ImVec2(unit_width, key_height));
+    {
+        if (ImGui::IsItemActivated())
+        {
+            backspace_vr_keyboard_text();
+            g_vr_keyboard_backspace_hold_seconds = 0.0f;
+            g_vr_keyboard_backspace_repeat_seconds = 0.0f;
+        }
+        else if (ImGui::IsItemActive())
+        {
+            constexpr float repeat_delay = 0.45f;
+            constexpr float repeat_interval = 0.05f;
+            g_vr_keyboard_backspace_hold_seconds += ImGui::GetIO().DeltaTime;
+            if (g_vr_keyboard_backspace_hold_seconds >= repeat_delay)
+            {
+                g_vr_keyboard_backspace_repeat_seconds += ImGui::GetIO().DeltaTime;
+                while (g_vr_keyboard_backspace_repeat_seconds >= repeat_interval)
+                {
+                    backspace_vr_keyboard_text();
+                    g_vr_keyboard_backspace_repeat_seconds -= repeat_interval;
+                }
+            }
+        }
+        else
+        {
+            g_vr_keyboard_backspace_hold_seconds = 0.0f;
+            g_vr_keyboard_backspace_repeat_seconds = 0.0f;
+        }
+    }
+
+    // Home row: slight indent, 9 letter keys, return fills the rest of the row.
+    const float home_indent = unit_width * 0.45f;
+    const float home_width = unit_width;
+    const float return_width = board_width - home_indent - 9.0f * home_width - 9.0f * key_gap;
+    ImGui::SetCursorPos(ImVec2(keyboard_left + board_left + home_indent,
+                               keyboard_y + key_height + key_gap));
+    const char* home_row = g_vr_keyboard_symbols ? "-_+=[]{}?" : "asdfghjkl";
+    for (int i = 0; i < 9; ++i)
+    {
+
+        char value = home_row[i];
+        if (!g_vr_keyboard_symbols && g_vr_keyboard_shift)
+            value = static_cast<char>(value - 'a' + 'A');
+        const std::string key(1, value);
+        draw_key(key, key, home_width, i != 0);
+    }
+    ImGui::SameLine(0.0f, key_gap);
+    if (ImGui::Button("return", ImVec2(return_width, key_height)))
+    {
+
+        if (g_vr_keyboard_multiline)
+            insert_vr_keyboard_text("\n");
+        else
+            finish_vr_keyboard(true);
+    }
+
+    const float left_shift_width = unit_width;
+    const float right_shift_width = unit_width * 1.3f;
+    const float bottom_letter_width =
+        (board_width - left_shift_width - right_shift_width - 10.0f * key_gap) / 9.0f;
+    const float punctuation_width = bottom_letter_width;
+    ImGui::SetCursorPos(ImVec2(keyboard_left + board_left,
+                               keyboard_y + (key_height + key_gap) * 2.0f));
+    if (ImGui::Button("SHIFT##shift_left", ImVec2(left_shift_width, key_height)))
+        g_vr_keyboard_shift = !g_vr_keyboard_shift;
+    const char* bottom_row = g_vr_keyboard_symbols ? ",;:/\\<>" : "yxcvbnm";
+    for (int i = 0; i < 7; ++i)
+    {
+
+        char value = bottom_row[i];
+        if (!g_vr_keyboard_symbols && g_vr_keyboard_shift)
+            value = static_cast<char>(value - 'a' + 'A');
+        const std::string key(1, value);
+        draw_key(key, key, bottom_letter_width, true);
+    }
+    draw_key(g_vr_keyboard_symbols ? "?" : ",",
+             g_vr_keyboard_symbols ? "?" : ",", punctuation_width, true);
+    draw_key(g_vr_keyboard_symbols ? "!" : ".",
+             g_vr_keyboard_symbols ? "!" : ".", punctuation_width, true);
+    ImGui::SameLine(0.0f, key_gap);
+    if (ImGui::Button("SHIFT##shift_right", ImVec2(right_shift_width, key_height)))
+        g_vr_keyboard_shift = !g_vr_keyboard_shift;
+
+    const float bottom_y = keyboard_y + (key_height + key_gap) * 3.0f;
+    const float sym_width = unit_width * 1.73f;
+    const float com_width = unit_width * 1.07f;
+    const float dash_width = unit_width * 1.22f;
+    const float smiley_width = unit_width * 1.22f;
+    const float hide_width = unit_width * 1.60f;
+    const float space_width = board_width - sym_width - com_width - dash_width -
+                              smiley_width - hide_width - 5.0f * key_gap;
+    ImGui::SetCursorPos(ImVec2(keyboard_left + board_left, bottom_y));
+    if (ImGui::Button(g_vr_keyboard_symbols ? "ABC" : "&123",
+                      ImVec2(sym_width, key_height)))
+        g_vr_keyboard_symbols = !g_vr_keyboard_symbols;
+    draw_key(".com", ".com", com_width, true, true);
+    draw_key("space", " ", space_width, true);
+    draw_key("-", "-", dash_width, true);
+    draw_key(":-)", ":-)", smiley_width, true);
+    ImGui::SameLine(0.0f, key_gap);
+    if (ImGui::Button("exit", ImVec2(hide_width, key_height)))
+        finish_vr_keyboard(false);
+
+    const float grab_width = 138.0f * scale;
+    const float grab_height = 9.0f * scale;
+    const ImVec2 grab_min(window_pos.x + (width - grab_width) * 0.5f,
+                          window_pos.y + height - 43.0f * scale);
+    const ImVec2 grab_max(grab_min.x + grab_width, grab_min.y + grab_height);
+    draw_list->AddRectFilled(grab_min, grab_max, IM_COL32(190, 202, 220, 190), grab_height * 0.5f);
+
+    ImGui::End();
+    ImGui::PopStyleColor(7);
+    ImGui::PopStyleVar(7);
 }
 
 bool browser_view_is_page_fullscreen(void)
@@ -1593,121 +1971,8 @@ void browser_view_draw(ImVec2 size, BrowserRenderSurface surface)
 
     process_focused_editable_query(surface);
 
-    bool keyboard_result_received = false;
-    bool keyboard_submitted_text = false;
-
-    std::string keyboard_live_text;
-    std::uint32_t keyboard_live_caret_utf8 = 0;
-
-    if (steamvr_keyboard::take_update(keyboard_live_text, &keyboard_live_caret_utf8))
-    {
-
-        if (g_web_keyboard_target_active)
-        {
-
-            cdp_client_update_focused_editable(
-                keyboard_live_text, keyboard_live_caret_utf8, false);
-            g_page_input_focus.store(false);
-        }
-        else
-        {
-
-            if (!g_keyboard_address_text_pending)
-            {
-
-                g_keyboard_address_original_url = current_url_copy();
-                g_keyboard_address_text_pending = true;
-            }
-            
-            strncpy_s(g_address_buffer, sizeof(g_address_buffer), keyboard_live_text.c_str(), _TRUNCATE);
-
-            g_address_initialized = true;
-            g_address_keyboard_selection_active = false;
-            g_address_input_buffer_needs_reload = true;
-            g_page_input_focus.store(false);
-        }
-    }
-
-    std::string keyboard_text;
-    std::uint32_t keyboard_result_caret_utf8 = 0;
-
-    if (steamvr_keyboard::take_result(keyboard_text, &keyboard_result_caret_utf8))
-    {
-
-        keyboard_result_received = true;
-        g_page_input_focus.store(false);
-
-        if (g_web_keyboard_target_active)
-        {
-
-            cdp_client_update_focused_editable(
-                keyboard_text, keyboard_result_caret_utf8, true);
-            if (!g_web_keyboard_target_multiline)
-            {
-                cdp_client_press_enter_on_focused_editable();
-            }
-            set_local_status(g_web_keyboard_target_password
-                ? "Password field input completed."
-                : "Webpage text input completed.");
-            g_web_keyboard_target_active = false;
-            g_web_keyboard_target_multiline = false;
-            g_web_keyboard_target_password = false;
-        }
-        else
-        {
-
-            g_address_keyboard_selection_active = false;
-
-            ImGui::ClearActiveID();
-
-            if (keyboard_text.empty())
-            {
-
-                g_keyboard_address_text_pending = false;
-                g_keyboard_address_original_url.clear();
-
-                const std::string current = current_url_copy();
-
-                strncpy_s(g_address_buffer, sizeof(g_address_buffer), current.c_str(), _TRUNCATE);
-                set_local_status("SteamVR keyboard closed without an address.");
-            }
-            else
-            {
-
-                g_keyboard_address_original_url = current_url_copy();
-                g_keyboard_address_text_pending = true;
-
-                strncpy_s(g_address_buffer, sizeof(g_address_buffer), keyboard_text.c_str(), _TRUNCATE);
-
-                keyboard_submitted_text = true;
-
-                set_local_status("SteamVR keyboard text received. Sending it to the browser...");
-            }
-        }
-
-        g_address_initialized = true;
-    }
-
-    std::string keyboard_error;
-
-    if (steamvr_keyboard::take_error(keyboard_error))
-    {
-
-        g_address_keyboard_selection_active = false;
-        g_web_keyboard_target_active = false;
-        g_web_keyboard_target_multiline = false;
-        g_web_keyboard_target_password = false;
-
-        set_local_status(keyboard_error);
-    }
-
-    std::string keyboard_warning;
-    
-    if (steamvr_keyboard::take_warning(keyboard_warning))
-    {
-
-        set_local_status(keyboard_warning);
-    }
+    const bool keyboard_submitted_text = g_keyboard_address_submit_pending;
+    g_keyboard_address_submit_pending = false;
 
     if (ImGui::IsKeyReleased(ImGuiKey_L))
     {
@@ -1777,18 +2042,17 @@ void browser_view_draw(ImVec2 size, BrowserRenderSurface surface)
 
     const std::string current_url = current_url_copy();
 
-    if (g_keyboard_address_text_pending &&
-        current_url != g_keyboard_address_original_url)
+    if (g_keyboard_address_navigation_pending && current_url != g_keyboard_address_original_url)
     {
 
-        g_keyboard_address_text_pending = false;
+        g_keyboard_address_navigation_pending = false;
         g_keyboard_address_original_url.clear();
     }
 
     const bool address_focus_request = address_shortcut;
     if (!g_address_initialized || (!ImGui::IsAnyItemActive() &&
-        !address_focus_request && !keyboard_result_received &&
-        !g_keyboard_address_text_pending))
+        !address_focus_request && !keyboard_submitted_text &&
+        !g_keyboard_address_navigation_pending && !g_vr_keyboard_address_editing))
     {
 
         strncpy_s(g_address_buffer, sizeof(g_address_buffer), current_url.c_str(), _TRUNCATE);
@@ -1879,34 +2143,6 @@ void browser_view_draw(ImVec2 size, BrowserRenderSurface surface)
 
     const ImGuiID address_id = ImGui::GetID("##BrowserAddress");
 
-    if (g_address_keyboard_selection_active)
-    {
-
-        if (ImGui::GetInputTextState(address_id) != nullptr)
-        {
-
-            ImGui::SetActiveID(address_id, ImGui::GetCurrentWindow());
-            ImGui::SetFocusID(address_id, ImGui::GetCurrentWindow());
-        }
-        else
-        {
-
-            g_address_keyboard_selection_active = false;
-        }
-    }
-
-    if (g_address_input_buffer_needs_reload)
-    {
-
-        if (ImGuiInputTextState* input_state = ImGui::GetInputTextState(address_id))
-        {
-
-            input_state->ReloadUserBufAndMoveToEnd();
-        }
-
-        g_address_input_buffer_needs_reload = false;
-    }
-
     const ImGuiInputTextFlags address_flags = ImGuiInputTextFlags_EnterReturnsTrue |
         (address_focus_request ? ImGuiInputTextFlags_AutoSelectAll : ImGuiInputTextFlags_None);
     const bool address_edited_navigate = ImGui::InputText("##BrowserAddress", g_address_buffer,
@@ -1934,9 +2170,6 @@ void browser_view_draw(ImVec2 size, BrowserRenderSurface surface)
     {
 
         g_page_input_focus.store(false);
-        g_web_keyboard_target_active = false;
-        g_web_keyboard_target_multiline = false;
-        g_web_keyboard_target_password = false;
         invalidate_focused_editable_query();
     }
     if (address_pointer_released)
@@ -1944,8 +2177,6 @@ void browser_view_draw(ImVec2 size, BrowserRenderSurface surface)
 
         std::uint32_t selection_start = static_cast<std::uint32_t>(std::strlen(g_address_buffer));
         std::uint32_t selection_end = selection_start;
-
-        const ImGuiID address_id = ImGui::GetID("##BrowserAddress");
 
         if (ImGuiInputTextState* input_state = ImGui::GetInputTextState(address_id))
         {
@@ -1969,29 +2200,43 @@ void browser_view_draw(ImVec2 size, BrowserRenderSurface surface)
         app_log("browser", "VR address field trigger released: selection [%u, %u] of %zu UTF-8 bytes",
                 selection_start, selection_end, std::strlen(g_address_buffer));
 
-        steamvr_keyboard::KeyboardAnchor keyboard_anchor{};
+        ImGui::ClearActiveID();
+        begin_vr_keyboard(true, std::string(g_address_buffer), false, false,
+                          selection_start, selection_end);
+        set_local_status("VR keyboard ready for the Browser address bar.");
+    }
+    if (surface == BrowserRenderSurface::VR && g_vr_keyboard_active &&
+        g_vr_keyboard_address_target &&
+        g_vr_keyboard_selection_start < g_vr_keyboard_selection_end)
+    {
 
-        const bool have_browser_pose =
-            vr_session_get_panel_pose(keyboard_anchor.panel_position,
-                                      keyboard_anchor.panel_orientation_xyzw) &&
-            vr_session_get_head_pose(keyboard_anchor.head_position,
-                                     keyboard_anchor.head_orientation_xyzw);
-        keyboard_anchor.panel_scale = vr_session_get_panel_scale();
-        if (steamvr_keyboard::request(std::string(g_address_buffer),
-                                      have_browser_pose ? &keyboard_anchor : nullptr,
-                                      false, false, selection_start, selection_end))
+        const size_t selection_start = std::min(g_vr_keyboard_selection_start,
+                                                g_vr_keyboard_text.size());
+        const size_t selection_end = std::min(g_vr_keyboard_selection_end,
+                                              g_vr_keyboard_text.size());
+        if (selection_end > selection_start)
         {
 
-            g_address_keyboard_selection_active = selection_start < selection_end;
-            
-            set_local_status(have_browser_pose
-                ? "Opening the SteamVR keyboard beside the Browser panel..."
-                : "Opening the SteamVR keyboard (Browser pose unavailable)...");
-        }
-        else
-        {
-
-            set_local_status("The SteamVR keyboard request could not be queued.");
+            const char* text = g_vr_keyboard_text.c_str();
+            const char* selected_begin = text + selection_start;
+            const char* selected_end = text + selection_end;
+            const ImVec2 prefix_size = ImGui::CalcTextSize(text, selected_begin, false);
+            const ImVec2 selected_size = ImGui::CalcTextSize(selected_begin, selected_end, false);
+            const ImVec2 field_min = ImGui::GetItemRectMin();
+            const ImVec2 field_max = ImGui::GetItemRectMax();
+            const ImGuiStyle& style = ImGui::GetStyle();
+            const ImVec2 text_pos(field_min.x + style.FramePadding.x + prefix_size.x,
+                                  field_min.y + style.FramePadding.y);
+            const ImVec2 highlight_min(text_pos.x, text_pos.y);
+            const ImVec2 highlight_max(text_pos.x + selected_size.x,
+                                       text_pos.y + ImGui::GetFontSize());
+            ImDrawList* draw_list = ImGui::GetWindowDrawList();
+            draw_list->PushClipRect(field_min, field_max, true);
+            draw_list->AddRectFilled(highlight_min, highlight_max,
+                                     IM_COL32(42, 132, 255, 210));
+            draw_list->AddText(ImGui::GetFont(), ImGui::GetFontSize(), text_pos,
+                               IM_COL32(255, 255, 255, 255), selected_begin, selected_end);
+            draw_list->PopClipRect();
         }
     }
     const bool navigate = address_edited_navigate || keyboard_submitted_text;

@@ -3,7 +3,7 @@
  *
  * Manages the OpenXR instance/session, headset and controller tracking,
  * swapchains, stereo frame rendering, alpha/opaque blend mode, and the
- * floating quad layer used by the VR interface.
+ * independent floating quad layers used by the VR interface.
  *
  * Notes:
  * - Session, swapchain, and graphics operations are tied to the thread that
@@ -158,14 +158,26 @@ namespace
     int64_t g_color_format = 0;
 
     EyeSwapchain g_panel;
+    EyeSwapchain g_keyboard;
 
     bool g_panel_acquired = false;
     bool g_panel_has_image = false;
     bool g_panel_visible = false;
     bool g_panel_texture_dimensions_logged = false;
+    bool g_keyboard_acquired = false;
+    bool g_keyboard_has_image = false;
+    bool g_keyboard_visible = false;
+    bool g_keyboard_texture_dimensions_logged = false;
 
     XrPosef g_panel_pose = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, -1.5f}};
     XrExtent2Df g_panel_size = {1.70f, 1.0625f};
+    XrPosef g_keyboard_pose = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, -0.25f, -1.42f}};
+    XrExtent2Df g_keyboard_size = {1.70f, 0.6375f};
+    GLint g_keyboard_prev_read_fb = 0;
+    GLint g_keyboard_prev_draw_fb = 0;
+    GLint g_keyboard_prev_viewport[4] = {0, 0, 0, 0};
+    bool g_keyboard_prev_scissor = false;
+    bool g_keyboard_prev_srgb = false;
     GLint g_panel_prev_read_fb = 0;
     GLint g_panel_prev_draw_fb = 0;
     GLint g_panel_prev_viewport[4] = {0, 0, 0, 0};
@@ -204,6 +216,7 @@ namespace
     bool g_previous_toggle_left = false;
     bool g_previous_toggle_right = false;
     bool g_previous_pause = false;
+    std::array<bool, 2> g_previous_trigger_down = {false, false};
     bool g_panel_toggle_pending = false;
     bool g_pause_pending = false;
 
@@ -571,12 +584,22 @@ namespace
 
             xrDestroySwapchain(g_panel.handle);
         }
+        if (g_keyboard.handle != XR_NULL_HANDLE)
+        {
+
+            xrDestroySwapchain(g_keyboard.handle);
+        }
 
         g_panel = EyeSwapchain();
+        g_keyboard = EyeSwapchain();
         g_panel_acquired = false;
         g_panel_has_image = false;
         g_panel_visible = false;
         g_panel_texture_dimensions_logged = false;
+        g_keyboard_acquired = false;
+        g_keyboard_has_image = false;
+        g_keyboard_visible = false;
+        g_keyboard_texture_dimensions_logged = false;
         g_color_format = 0;
 
         for (XrSpace& aim_space : g_aim_spaces)
@@ -606,6 +629,7 @@ namespace
         g_hand_paths = {XR_NULL_PATH, XR_NULL_PATH};
         g_last_interaction_profiles = {XR_NULL_PATH, XR_NULL_PATH};
         g_controller_input = {};
+        g_previous_trigger_down = {false, false};
         g_controller_actions_ready = false;
         g_frame_profile_enabled = false;
         g_generic_controller_enabled = false;
@@ -958,6 +982,7 @@ namespace
         {
 
             g_controller_input = {};
+            g_previous_trigger_down = {false, false};
             g_previous_toggle_left = false;
             g_previous_toggle_right = false;
             g_previous_pause = false;
@@ -1014,8 +1039,14 @@ namespace
             get_boolean_action_state(g_select_action, g_hand_paths[hand],
                                     &select_active, &select_down);
             input.trigger_value = std::clamp(input.trigger_value, 0.0f, 1.0f);
-            input.trigger_down = (trigger_active && input.trigger_value >= 0.55f) ||
-                                (select_active && select_down);
+            constexpr float kTriggerPressThreshold = 0.35f;
+            constexpr float kTriggerReleaseThreshold = 0.20f;
+            const float trigger_threshold = g_previous_trigger_down[hand]
+                ? kTriggerReleaseThreshold : kTriggerPressThreshold;
+            input.trigger_down = (trigger_active &&
+                                  input.trigger_value >= trigger_threshold) ||
+                                 (select_active && select_down);
+            g_previous_trigger_down[hand] = input.trigger_down;
             bool stick_active = false;
             get_float_action_state(g_thumbstick_y_action, g_hand_paths[hand],
                                 &stick_active, &input.thumbstick_y);
@@ -2025,6 +2056,166 @@ void vr_session_panel_end(void)
     g_panel_acquired = false;
 }
 
+
+bool vr_session_keyboard_begin(int width, int height)
+{
+
+    if (!g_session_running || g_session == XR_NULL_HANDLE || g_keyboard_acquired || width <= 0 ||
+        height <= 0 || g_color_format == 0 || g_framebuffer == 0 || !g_gl.bind_framebuffer)
+    {
+
+        return false;
+    }
+
+    if (g_keyboard.handle != XR_NULL_HANDLE && (g_keyboard.width != width || g_keyboard.height != height))
+    {
+
+        xrDestroySwapchain(g_keyboard.handle);
+        g_keyboard = EyeSwapchain();
+        g_keyboard_has_image = false;
+        g_keyboard_texture_dimensions_logged = false;
+    }
+
+    if (g_keyboard.handle == XR_NULL_HANDLE)
+    {
+
+        XrSwapchainCreateInfo swapchain_info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+        swapchain_info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+        swapchain_info.format = g_color_format;
+        swapchain_info.sampleCount = 1;
+        swapchain_info.width = static_cast<uint32_t>(width);
+        swapchain_info.height = static_cast<uint32_t>(height);
+        swapchain_info.faceCount = 1;
+        swapchain_info.arraySize = 1;
+        swapchain_info.mipCount = 1;
+        EyeSwapchain created;
+        created.width = width;
+        created.height = height;
+
+        if (!xr_ok(xrCreateSwapchain(g_session, &swapchain_info, &created.handle), "xrCreateSwapchain(keyboard)"))
+        {
+
+            return false;
+        }
+
+        uint32_t image_count = 0;
+
+        if (!xr_ok(xrEnumerateSwapchainImages(created.handle, 0, &image_count, nullptr),
+                   "xrEnumerateSwapchainImages(keyboard count)"))
+        {
+
+            xrDestroySwapchain(created.handle);
+            return false;
+        }
+        created.images.resize(image_count);
+        for (XrSwapchainImageOpenGLKHR& image : created.images)
+        {
+
+            image.type = XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_KHR;
+            image.next = nullptr;
+        }
+        if (!xr_ok(xrEnumerateSwapchainImages(created.handle, image_count, &image_count,
+                                               reinterpret_cast<XrSwapchainImageBaseHeader*>(created.images.data())),
+                   "xrEnumerateSwapchainImages(keyboard)"))
+        {
+
+            xrDestroySwapchain(created.handle);
+            return false;
+        }
+        g_keyboard = created;
+        app_log("openxr", "UI keyboard swapchain: %dx%d images=%u format=0x%llX",
+                width, height, image_count, static_cast<unsigned long long>(g_color_format));
+    }
+
+    XrSwapchainImageAcquireInfo acquire_info{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+    uint32_t image_index = 0;
+
+    if (!xr_ok(xrAcquireSwapchainImage(g_keyboard.handle, &acquire_info, &image_index),
+               "xrAcquireSwapchainImage(keyboard)"))
+    {
+
+        return false;
+    }
+    XrSwapchainImageWaitInfo wait_info{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    wait_info.timeout = XR_INFINITE_DURATION;
+
+    if (!xr_ok(xrWaitSwapchainImage(g_keyboard.handle, &wait_info), "xrWaitSwapchainImage(keyboard)"))
+    {
+
+        return false;
+    }
+    g_keyboard_acquired = true;
+
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &g_keyboard_prev_read_fb);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &g_keyboard_prev_draw_fb);
+    glGetIntegerv(GL_VIEWPORT, g_keyboard_prev_viewport);
+
+    g_keyboard_prev_scissor = glIsEnabled(GL_SCISSOR_TEST) == GL_TRUE;
+    g_keyboard_prev_srgb = glIsEnabled(GL_FRAMEBUFFER_SRGB) == GL_TRUE;
+
+    g_gl.bind_framebuffer(GL_FRAMEBUFFER, g_framebuffer);
+    g_gl.framebuffer_texture_2d(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                                g_keyboard.images[image_index].image, 0);
+    if (!g_keyboard_texture_dimensions_logged)
+    {
+
+        GLint previous_texture_binding = 0;
+        GLint texture_width = 0;
+        GLint texture_height = 0;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous_texture_binding);
+        glBindTexture(GL_TEXTURE_2D, g_keyboard.images[image_index].image);
+        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &texture_width);
+        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &texture_height);
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous_texture_binding));
+        app_log("openxr", "UI keyboard texture: requested=%dx%d actual=%dx%d texture=%u framebuffer=%u",
+                g_keyboard.width, g_keyboard.height, texture_width, texture_height,
+                static_cast<unsigned int>(g_keyboard.images[image_index].image),
+                static_cast<unsigned int>(g_framebuffer));
+        g_keyboard_texture_dimensions_logged = true;
+    }
+    if (g_gl.check_framebuffer_status(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+    {
+
+        set_status("The OpenXR UI keyboard framebuffer is incomplete.");
+        vr_session_keyboard_end();
+        return false;
+    }
+
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_FRAMEBUFFER_SRGB);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glViewport(0, 0, width, height);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    return true;
+}
+
+void vr_session_keyboard_end(void)
+{
+
+    if (!g_keyboard_acquired)
+    {
+
+        return;
+    }
+
+    if (g_keyboard_prev_scissor) { glEnable(GL_SCISSOR_TEST); }
+    if (g_keyboard_prev_srgb) { glEnable(GL_FRAMEBUFFER_SRGB); }
+    glViewport(g_keyboard_prev_viewport[0], g_keyboard_prev_viewport[1],
+               g_keyboard_prev_viewport[2], g_keyboard_prev_viewport[3]);
+    g_gl.bind_framebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(g_keyboard_prev_read_fb));
+    g_gl.bind_framebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(g_keyboard_prev_draw_fb));
+
+    XrSwapchainImageReleaseInfo release_info{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    if (xr_ok(xrReleaseSwapchainImage(g_keyboard.handle, &release_info), "xrReleaseSwapchainImage(keyboard)"))
+    {
+
+        g_keyboard_has_image = true;
+    }
+
+    g_keyboard_acquired = false;
+}
+
 void vr_session_set_video_view(float yaw_degrees, float pitch_degrees, float camera_fov_degrees)
 {
 
@@ -2100,6 +2291,29 @@ void vr_session_set_panel(bool visible, const float position[3], const float ori
     {
 
         g_panel_size = {width_m, height_m};
+    }
+}
+
+void vr_session_set_keyboard(bool visible, const float position[3], const float orientation_xyzw[4],
+                             float width_m, float height_m)
+{
+
+    g_keyboard_visible = visible;
+    if (position)
+    {
+
+        g_keyboard_pose.position = {position[0], position[1], position[2]};
+    }
+    if (orientation_xyzw)
+    {
+
+        g_keyboard_pose.orientation = {orientation_xyzw[0], orientation_xyzw[1],
+                                       orientation_xyzw[2], orientation_xyzw[3]};
+    }
+    if (width_m > 0.0f && height_m > 0.0f)
+    {
+
+        g_keyboard_size = {width_m, height_m};
     }
 }
 
@@ -2258,7 +2472,7 @@ void vr_session_render_frame(unsigned int source_texture,
     projection_layer.viewCount = static_cast<uint32_t>(projection_views.size());
     projection_layer.views = projection_views.data();
 
-    const XrCompositionLayerBaseHeader* layers[2] = {};
+    const XrCompositionLayerBaseHeader* layers[3] = {};
     uint32_t layer_count = 0;
     if (have_projection_layer)
     {
@@ -2281,6 +2495,23 @@ void vr_session_render_frame(unsigned int source_texture,
         panel_layer.pose = g_panel_pose;
         panel_layer.size = g_panel_size;
         layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&panel_layer);
+    }
+
+    XrCompositionLayerQuad keyboard_layer{XR_TYPE_COMPOSITION_LAYER_QUAD};
+    if (frame_state.shouldRender && g_keyboard_visible && g_keyboard_has_image && !g_keyboard_acquired &&
+        g_keyboard.handle != XR_NULL_HANDLE)
+    {
+
+        keyboard_layer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+        keyboard_layer.space = g_space;
+        keyboard_layer.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+        keyboard_layer.subImage.swapchain = g_keyboard.handle;
+        keyboard_layer.subImage.imageRect.offset = {0, 0};
+        keyboard_layer.subImage.imageRect.extent = {g_keyboard.width, g_keyboard.height};
+        keyboard_layer.subImage.imageArrayIndex = 0;
+        keyboard_layer.pose = g_keyboard_pose;
+        keyboard_layer.size = g_keyboard_size;
+        layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&keyboard_layer);
     }
 
     XrFrameEndInfo end_info{XR_TYPE_FRAME_END_INFO};
@@ -2404,6 +2635,20 @@ void vr_session_panel_end(void)
 }
 
 void vr_session_set_panel(bool, const float*, const float*, float, float)
+{
+}
+
+bool vr_session_keyboard_begin(int, int)
+{
+
+    return false;
+}
+
+void vr_session_keyboard_end(void)
+{
+}
+
+void vr_session_set_keyboard(bool, const float*, const float*, float, float)
 {
 }
 

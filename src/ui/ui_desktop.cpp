@@ -10,6 +10,11 @@
  * The Browser header and page content share one ImGui window. The browser viewport is
  * clipped to its child region below the header so webpage frames cannot cover application controls.
  *
+ * WEBXR HANDOFF
+ * -------------
+ * WebXR request/end events are consumed on the render thread so OpenXR session
+ * shutdown and restoration remain on the thread that owns the graphics context.
+ *
  * Notes:
  * - UI state and drawing are coordinated from the application/render thread.
  * - Keep calls into media, browser, device, and VR subsystems at their existing
@@ -17,6 +22,7 @@
  */
 #include "ui_desktop.h"
 #include "browser/browser_view.h"
+#include "browser/cdp_client.h"
 #include "devices_window.h"
 #include "app/script_playback.h"
 #include "core/log.h"
@@ -98,6 +104,7 @@ namespace
     int g_browser_fullscreen_previous_width = 1280;
     int g_browser_fullscreen_previous_height = 800;
     bool g_drawing_vr_panel = false;
+    bool g_webxr_suspended = false;
     bool g_vr_panel_play_requested = false;
     bool g_vr_ar_settings_open = false;
     char g_vr_ar_sample_status[160] = "Select three background areas to capture a range of tones.";
@@ -2320,7 +2327,7 @@ namespace
         ImVec2 button_pos = ImGui::GetCursorScreenPos();
 
         const bool xr_initialized = vr_session_is_initialized();
-        const bool vr_mode_on = video_format_vr_mode() || xr_initialized;
+        const bool vr_mode_on = video_format_vr_mode() || xr_initialized || g_webxr_suspended;
 
         const ImVec4 vr_button_color = vr_mode_on
             ? ImVec4(0.20f, 0.45f, 0.62f, 1.00f)
@@ -2339,10 +2346,20 @@ namespace
                                             button_height)))
         {
 
-            if (xr_initialized)
+            if (xr_initialized || g_webxr_suspended)
             {
 
-                vr_session_shutdown();
+                if (xr_initialized)
+                {
+
+                    vr_session_shutdown();
+                }
+                g_webxr_suspended = false;
+                if (browser_view_is_open())
+                {
+
+                    browser_view_set_capture_visible(true);
+                }
                 media_player_set_vr_preview_enabled(false);
                 video_format_set_vr_mode(false);
                 std::snprintf(status, status_size, "VR Mode off. OpenXR headset output stopped.");
@@ -2371,8 +2388,8 @@ namespace
         if (ImGui::IsItemHovered())
         {
 
-            ImGui::SetTooltip(xr_initialized
-                ? "Stop OpenXR headset output"
+            ImGui::SetTooltip(xr_initialized || g_webxr_suspended
+                ? "Stop VR mode"
                 : "Start OpenXR headset output (SteamVR must be running)");
         }
 
@@ -3878,6 +3895,52 @@ void ui_vr_ar_color_sampling_record(const float rgb[3], float color_radius)
 
 void ui_desktop_render(GLFWwindow* window)
 {
+
+    const std::uint32_t webxr_events = cdp_client_consume_webxr_events();
+    if ((webxr_events & CdpWebXrEventRequest) &&
+        !(webxr_events & CdpWebXrEventFailed) &&
+        !g_webxr_suspended && vr_session_is_initialized())
+    {
+
+        vr_session_shutdown();
+        g_webxr_suspended = true;
+        if (browser_view_is_open())
+        {
+
+            browser_view_set_capture_visible(false);
+        }
+        app_log("webxr", "Released Tri_Player OpenXR session for a website immersive VR request");
+    }
+
+    if ((webxr_events & (CdpWebXrEventEnded | CdpWebXrEventFailed)) && g_webxr_suspended)
+    {
+
+        g_webxr_suspended = false;
+        if (video_format_vr_mode() && vr_session_initialize())
+        {
+
+            app_log("webxr", "Restored Tri_Player OpenXR session after the website WebXR session ended");
+        }
+        else if (video_format_vr_mode())
+        {
+
+            const char* failure = vr_session_status();
+            media_player_set_vr_preview_enabled(false);
+            video_format_set_vr_mode(false);
+            app_log("webxr", "Could not restore Tri_Player OpenXR after WebXR: %s", failure);
+        }
+        if (browser_view_is_open())
+        {
+
+            browser_view_set_capture_visible(true);
+        }
+    }
+
+    if (webxr_events & CdpWebXrEventStarted)
+    {
+
+        app_log("webxr", "Website immersive WebXR session started");
+    }
 
     g_main_window = window;
 

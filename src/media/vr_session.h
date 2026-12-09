@@ -44,8 +44,8 @@
  * pose when valid. vr_session_get_panel_pose(position, orientation) copies the last
  * submitted Browser/menu quad pose in LOCAL coordinates.
  *
- * FLOATING UI QUAD
- * ---------------
+ * FLOATING UI QUADS
+ * -----------------
  * vr_session_panel_begin(width, height) acquires/creates the panel swapchain image,
  * binds its framebuffer, and clears it transparent. Draw the ImGui panel while the
  * image is acquired, then call vr_session_panel_end() to restore previous GL state
@@ -56,6 +56,8 @@
  * vr_session_set_panel(visible, position, orientation, width_m, height_m) controls
  * the quad layer pose and dimensions in OpenXR LOCAL space (meters; quaternion x/y/z/w).
  * The quad faces +Z. Its visibility and pose are independent of the video projection.
+ * The keyboard uses its own swapchain and quad layer so it can move independently over
+ * the Browser without hiding or replacing it.
  *
  * VIDEO VIEW / FRAME SUBMISSION
  * -----------------------------
@@ -67,8 +69,8 @@
  * vr_session_render_frame(source_texture, source_size, format) performs the per-frame
  * OpenXR event/frame flow: wait for the predicted frame, locate views, acquire each
  * eye image, render it through vr_preview, release images, and submit the projection
- * layer (plus the floating panel layer when visible). It is the central headset
- * presentation call and belongs on the GL-context-owning render thread.
+ * layers (plus the independent Browser and keyboard quads when visible). This is the
+ * central headset presentation call and belongs on the GL-context-owning render thread.
  *
  * THREADING / RESOURCE RULES
  * --------------------------
@@ -117,8 +119,12 @@ bool vr_session_get_panel_pose(float position[3], float orientation_xyzw[4]);
 float vr_session_get_panel_scale(void);
 bool vr_session_panel_begin(int width, int height);
 void vr_session_panel_end(void);
+bool vr_session_keyboard_begin(int width, int height);
+void vr_session_keyboard_end(void);
 void vr_session_set_panel(bool visible, const float position[3], const float orientation_xyzw[4],
                           float width_m, float height_m);
+void vr_session_set_keyboard(bool visible, const float position[3], const float orientation_xyzw[4],
+                             float width_m, float height_m);
 void vr_session_set_video_view(float yaw_degrees, float pitch_degrees, float camera_fov_degrees);
 void vr_session_set_flat_perspective_world_orientation(const float orientation_xyzw[4], bool enabled);
 void vr_session_render_frame(unsigned int source_texture,

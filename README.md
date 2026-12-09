@@ -60,7 +60,7 @@ cmake -S . -B build -DTRI_PLAYER_ENABLE_LIBMPV=ON
 cmake --build build --config Release --target Tri_Player
 ```
 
-The first configure downloads GLFW, IXWebSocket, nlohmann/json, the OpenXR SDK, the OpenVR SDK and the mpv headers, so it needs an internet connection and may take a few minutes.
+The first configure downloads GLFW, IXWebSocket, nlohmann/json, the OpenXR SDK and the mpv headers, so it needs an internet connection and may take a few minutes.
 
 If you installed CMake somewhere that is not on your `PATH`, call it by full path, for example:
 
@@ -80,7 +80,6 @@ The build also places these runtime files in that folder:
 
 ```text
 build\Release\mpv-2.dll
-build\Release\Tri_Player_SteamVR_Keyboard.exe
 ```
 
 Run the application:
@@ -113,7 +112,6 @@ The Windows x64 package contains:
 
 ```text
 Tri_Player.exe
-Tri_Player_SteamVR_Keyboard.exe
 mpv-2.dll
 README.md
 LICENSE
@@ -124,7 +122,6 @@ src/ui/res/
 ```
 
 - `Tri_Player.exe` is the main application.
-- `Tri_Player_SteamVR_Keyboard.exe` is the SteamVR keyboard companion.
 - `mpv-2.dll` provides the libmpv video playback backend.
 - `src/ui/res/` contains the application's interface graphics and icons. Preserve this directory and its relative path.
 - `docs/` contains the architecture and device documentation.
@@ -140,7 +137,7 @@ The static `.lib` files used during compilation are not runtime dependencies and
 3. Install the [Microsoft Visual C++ v14 Redistributable (x64)](https://aka.ms/vc14/vc_redist.x64.exe) if it is not already installed.
 4. Run `Tri_Player.exe`.
 
-Keep `mpv-2.dll`, `Tri_Player_SteamVR_Keyboard.exe`, and the `src/ui/res/` directory in their original locations relative to the main executable.
+Keep `mpv-2.dll` and the `src/ui/res/` directory in their original locations relative to the main executable.
 
 ### Release source and licensing
 

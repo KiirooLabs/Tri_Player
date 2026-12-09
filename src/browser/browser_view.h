@@ -9,7 +9,8 @@
  * textures. Keeping those responsibilities apart prevents an ImGui panel from
  * owning process handles, WebSocket lifetimes, or capture-thread synchronization.
  * The same view can therefore be presented on desktop, desktop-fullscreen, or the
- * VR quad without duplicating browser control logic.
+ * VR quad without duplicating browser control logic. The in-app VR keyboard temporarily
+ * draws on that same quad, inheriting its physical window scale and controller ray.
  *
  * TYPES
  * -----
@@ -57,6 +58,10 @@
  * browser_view_draw(size, surface)
  *   Draws the normal Browser panel, including its toolbar and captured page, for
  *   the requested desktop or VR surface dimensions.
+ *
+ * browser_view_vr_keyboard_active() and browser_view_vr_keyboard_draw(width, height)
+ *   Present the in-app VR text keyboard on the existing Browser quad. Its dimensions
+ *   follow that window's existing scale; placement and distance are handled by vr_ui.
  *
  * browser_view_draw_fullscreen(screen_pos, size)
  *   Draws only the page capture over the desktop viewport while the website's own
@@ -122,6 +127,8 @@ void browser_view_notify_chrome_closed(void);
 bool browser_view_is_open(void);
 bool browser_view_is_page_fullscreen(void);
 bool browser_view_has_input_focus(void);
+bool browser_view_vr_keyboard_active(void);
+void browser_view_vr_keyboard_draw(float width, float height);
 void browser_view_draw(ImVec2 size, BrowserRenderSurface surface = BrowserRenderSurface::Desktop);
 void browser_view_sync_chrome_behind(void* host_window);
 void browser_view_draw_fullscreen(ImVec2 screen_pos, ImVec2 size);

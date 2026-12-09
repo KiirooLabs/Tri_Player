@@ -37,6 +37,12 @@
  *   session attached, and current navigation/loading state. Do not collapse these
  *   into one boolean; a running worker does not guarantee a ready page.
  *
+ * WEBXR HANDOFF
+ * -------------
+ * cdp_client_consume_webxr_events() consumes a bitmask of WebXR request, start,
+ * end, and failure events reported by the page's main-world requestSession monitor.
+ * The render thread owns the resulting OpenXR lifecycle transition.
+ *
  * VIEWPORT / CAPTURE COORDINATION
  * -------------------------------
  * cdp_client_get_viewport_size() queries the actual Chrome page viewport.
@@ -62,9 +68,11 @@
  * -----------------------------------
  * cdp_client_query_focused_editable(callback) asynchronously inspects the focused
  * top-level input/textarea and retains the matching DOM element in the page. This
- * pinning lets a separate SteamVR keyboard keep editing the original field even if
- * the overlay steals native focus. Password fields are identified separately so
- * their contents are not treated as ordinary mirrored text.
+ * pinning lets the in-app VR keyboard keep editing the original field even if the
+ * overlay takes focus. A page-side highlight overlay keeps a captured text selection
+ * visible while the keyboard is open and is removed when editing begins or the pin
+ * is released. Password fields are identified separately so their contents are not
+ * exposed as ordinary preview text.
  *
  * cdp_client_update_focused_editable(text, caret_utf8_bytes, commit) updates the
  * retained field, restores the caret from a UTF-8 byte offset, and dispatches a
@@ -108,6 +116,14 @@ struct CdpFocusedEditableField
 using CdpFocusedEditableCallback =
     std::function<void(const CdpFocusedEditableField&)>;
 
+enum CdpWebXrEvent : std::uint32_t
+{
+    CdpWebXrEventRequest = 1u,
+    CdpWebXrEventStarted = 2u,
+    CdpWebXrEventEnded = 4u,
+    CdpWebXrEventFailed = 8u
+};
+
 bool cdp_client_start(const std::wstring& profile_directory);
 void cdp_client_stop(void);
 bool cdp_client_close_browser(void);
@@ -116,6 +132,7 @@ bool cdp_client_is_running(void);
 bool cdp_client_is_connected(void);
 bool cdp_client_is_page_ready(void);
 bool cdp_client_is_loading(void);
+std::uint32_t cdp_client_consume_webxr_events(void);
 bool cdp_client_get_viewport_size(int* width, int* height);
 bool cdp_client_match_viewport_to_size(int physical_width, int physical_height,
                                        bool allow_offscreen_resize = false);
@@ -134,6 +151,8 @@ bool cdp_client_dispatch_key_event(const char* type, const char* key,
                                    int modifiers, bool auto_repeat = false);
 bool cdp_client_insert_text(const std::string& text);
 bool cdp_client_query_focused_editable(CdpFocusedEditableCallback callback);
+bool cdp_client_restore_focused_editable_selection(void);
+bool cdp_client_release_focused_editable_selection(void);
 bool cdp_client_update_focused_editable(const std::string& text,
                                         std::uint32_t caret_utf8_bytes,
                                         bool commit = false);

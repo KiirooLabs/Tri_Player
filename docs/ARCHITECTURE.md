@@ -5,7 +5,6 @@ Tri_Player is a Windows desktop media player with optional OpenXR headset output
 The project builds two executables:
 
 - `Tri_Player.exe` (CMake target `Tri_Player`): the GLFW, Dear ImGui, OpenGL, media, desktop UI, browser, networking, and OpenXR-capable application.
-- `Tri_Player_SteamVR_Keyboard.exe`: a small OpenVR companion process that shows the SteamVR virtual keyboard for the VR Browser. It is built beside `Tri_Player.exe` and launched by it, so OpenVR and OpenXR are never initialized in the same process.
 
 Key module boundaries:
 
@@ -93,7 +92,7 @@ The Browser is an embedded view of a dedicated Chrome instance:
 - `browser_capture.*` selects the capture backend. Windows.Graphics.Capture (`browser_wgc_capture.*`) is preferred and is cropped to the page viewport; the CDP `Page.startScreencast` JPEG path (decoded with WIC) is the fallback. Only the newest frame is kept and the GL thread uploads it to a texture. Screencast/capture is enabled only while a Browser surface is actually visible.
 - `browser_view.*` draws the panel on three surfaces: desktop, desktop fullscreen (when the page enters its own fullscreen mode), and the VR panel. While the desktop Browser is shown, the native Chrome window is kept directly behind the Tri_Player window.
 
-In VR, the Browser is its own spatial window with a pose independent of the main VR menu. Holding the trigger on its header enters point-to-place mode: the panel follows the controller aim ray at a set depth (adjustable with the thumbstick, 0.65–4 m) and always faces the headset. Text entry uses the SteamVR keyboard: when an editable page field or the address bar is clicked, `steamvr_keyboard_client` sends the panel/head pose and initial text to `Tri_Player_SteamVR_Keyboard.exe`, which opens the OpenVR keyboard in the same world-space plane and returns in-progress and final text.
+In VR, the Browser is its own spatial window with a pose independent of the main VR menu. Holding the trigger on its header enters point-to-place mode: the panel follows the controller aim ray at a set depth (adjustable with the thumbstick, 0.65–4 m) and always faces the headset. Text entry uses an in-app VR keyboard drawn on the same Browser quad. It inherits the Browser window's existing physical scale; grabbing the keyboard header moves it around the user, and either thumbstick moves it closer or farther. When text entry ends, the Browser quad returns to its saved pose.
 
 ## Video format, desktop projection, and headset output
 
@@ -156,7 +155,7 @@ When diagnostic logging is enabled, OpenXR frame timing is reported every five s
 
 ## Build and configuration
 
-The project is Windows-oriented; the application targets and device engines use Win32/WinRT APIs. The desktop target also requires GLFW, OpenGL, Threads, Dear ImGui, IXWebSocket, and nlohmann/json, plus the OpenXR loader and OpenVR client library on Windows.
+The project is Windows-oriented; the application targets and device engines use Win32/WinRT APIs. The desktop target also requires GLFW, OpenGL, Threads, Dear ImGui, IXWebSocket, and nlohmann/json, plus the OpenXR loader on Windows.
 
 ```powershell
 cmake -S . -B build -DTRI_PLAYER_ENABLE_LIBMPV=ON
@@ -164,7 +163,7 @@ cmake --build build --config Release --target Tri_Player
 ```
 
 `build/` is generated CMake output, not source. It can be deleted and
-recreated with the configure command above; fetched GLFW/OpenXR/IXWebSocket/nlohmann_json/OpenVR/mpv-header
+recreated with the configure command above; fetched GLFW/OpenXR/IXWebSocket/nlohmann_json/mpv-header
 sources and generated project files will be recreated as needed.
 
 The default CMake options are:
@@ -175,7 +174,7 @@ The default CMake options are:
 | `TRI_PLAYER_ENABLE_LIBMPV` | `OFF` | Enable the libmpv media backend |
 | `MPV_ROOT` | `third_party/mpv` | Windows libmpv package location |
 
-CMake fetches GLFW 3.4, IXWebSocket v12.1.0 (built without TLS or zlib; both of its endpoints are loopback-only), and nlohmann/json 3.12.0. On Windows it also fetches OpenXR-SDK 1.1.65 and the OpenVR SDK v2.15.6 (only its small public client library is built, for the keyboard helper). When libmpv is enabled, it fetches the matching mpv public headers. The `Tri_Player` target produces the main application executable; `Tri_Player_SteamVR_Keyboard.exe` is copied beside it after each build. See [third-party dependencies](../third_party/README.md) and [third-party notices](../THIRD_PARTY_NOTICES.md).
+CMake fetches GLFW 3.4, IXWebSocket v12.1.0 (built without TLS or zlib; both of its endpoints are loopback-only), and nlohmann/json 3.12.0. On Windows it also fetches OpenXR-SDK 1.1.65. When libmpv is enabled, it fetches the matching mpv public headers. The `Tri_Player` target produces the main application executable. See [third-party dependencies](../third_party/README.md) and [third-party notices](../THIRD_PARTY_NOTICES.md).
 
 ## Diagnostics and reverse engineering
 

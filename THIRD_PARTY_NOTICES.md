@@ -44,13 +44,6 @@ OpenXR uses more than one license. The main API headers, XML registry, and loade
 - License: MIT.
 - License text: the `LICENSE.MIT` file in the fetched source tree.
 
-## OpenVR SDK (SteamVR keyboard helper)
-
-- Project: <https://github.com/ValveSoftware/openvr>
-- CMake source pin: tag `v2.15.6` (fetched on Windows builds).
-- License: BSD-3-Clause; the license file in the fetched tree is authoritative.
-- Only Valve's public client library sources (`openvr_api_public.cpp`, the `vrcore/*_public.cpp` helpers) and headers are built, statically, into the separate `Tri_Player_SteamVR_Keyboard` executable. That build also compiles the SDK's bundled `jsoncpp.cpp`, which carries its own license notice in the file header; retain it. `Tri_Player` itself does not link OpenVR.
-
 ## libmpv and its Windows package
 
 - Upstream project: <https://github.com/mpv-player/mpv>

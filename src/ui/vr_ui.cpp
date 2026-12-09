@@ -1,9 +1,9 @@
 /*
  * Tri_Player - Floating VR interface and controller interaction.
  *
- * Renders the separate ImGui context shown on an OpenXR quad layer and manages
+ * Renders independent ImGui contexts on dedicated OpenXR quad layers and manages
  * VR panel visibility, placement, controller pointing/input, and the VR-side
- * Browser and video-view interaction.
+ * Browser, keyboard, and video-view interaction.
  *
  * BROWSER PANEL RESIZE GRIPS
  * ------------------------
@@ -26,6 +26,7 @@
 #include "media/video_format.h"
 #include "ui/ui_desktop.h"
 #include "browser/browser_view.h"
+#include "browser/vr_keyboard_layout.h"
 
 #include <algorithm>
 #include <chrono>
@@ -52,6 +53,10 @@ constexpr int kPanelWidthPx = 1600;
 constexpr int kPanelHeightPx = 1000;
 constexpr float kPanelWidthM = 1.70f;
 constexpr float kPanelHeightM = 1.0625f;
+constexpr int kKeyboardWidthPx = browser_vr_keyboard_layout::canvas_width_px;
+constexpr int kKeyboardHeightPx = browser_vr_keyboard_layout::canvas_height_px;
+constexpr float kKeyboardWidthM = browser_vr_keyboard_layout::world_width_m;
+constexpr float kKeyboardHeightM = browser_vr_keyboard_layout::world_height_m;
 
 float g_panel_position[3] = {0.0f, 0.10f, -1.5f};
 float g_panel_orientation[4] = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -70,6 +75,7 @@ double g_stat_max_ms = 0.0;
 std::chrono::steady_clock::time_point g_stat_window_start = {};
 
 ImGuiContext* g_context = nullptr;
+ImGuiContext* g_keyboard_context = nullptr;
 bool g_failed = false;
 bool g_env_checked = false;
 bool g_enabled = true;
@@ -79,6 +85,8 @@ bool g_active_left_hand = false;
 bool g_previous_left_trigger = false;
 bool g_previous_right_trigger = false;
 bool g_last_mouse_down = false;
+bool g_last_keyboard_mouse_down = false;
+bool g_previous_keyboard_active = false;
 
 bool g_browser_pointer_drag_captured = false;
 int g_browser_pointer_drag_hand = -1;
@@ -141,6 +149,14 @@ float g_menu_panel_position[3] = {};
 float g_menu_panel_orientation[4] = {0.0f, 0.0f, 0.0f, 1.0f};
 float g_browser_panel_position[3] = {};
 float g_browser_panel_orientation[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+bool g_keyboard_pose_initialized = false;
+float g_keyboard_position[3] = {0.0f, -0.20f, -1.42f};
+float g_keyboard_orientation[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+float g_keyboard_zoom_depth_m = 1.8f;
+bool g_keyboard_panel_positioning = false;
+int g_keyboard_panel_positioning_hand = -1;
+float g_keyboard_positioning_depth_m = 1.8f;
+float g_keyboard_positioning_anchor_local[2] = {};
 bool g_drag_head_reference_valid = false;
 float g_drag_head_inverse_orientation[4] = {0.0f, 0.0f, 0.0f, 1.0f};
 
@@ -216,6 +232,7 @@ void rotate_vector(const float q_in[4], const float v[3], float out[3])
 
 void quaternion_multiply(const float a[4], const float b[4], float out[4]);
 void normalize_quaternion(float q[4]);
+void ensure_panel_pose_near_head(void);
 
 void make_panel_face_viewer(const float panel_position[3], const float head_position[3],
                             float orientation[4])
@@ -244,8 +261,9 @@ void make_panel_face_viewer(const float panel_position[3], const float head_posi
 bool browser_panel_position_handle(float pixel_x, float pixel_y)
 {
 
+    const float right_margin = browser_view_vr_keyboard_active() ? 18.0f : 340.0f;
     return pixel_y >= 8.0f && pixel_y <= 88.0f &&
-           pixel_x >= 18.0f && pixel_x < panel_canvas_width_px() - 340.0f;
+           pixel_x >= 18.0f && pixel_x < panel_canvas_width_px() - right_margin;
 }
 
 int browser_resolution_handle(float pixel_x, float pixel_y)
@@ -403,13 +421,12 @@ void save_active_panel_pose(void)
 
     if (!g_panel_pose_initialized)
         return;
-    
-        if (g_active_pose_is_browser)
+
+    if (g_active_pose_is_browser)
     {
 
         std::memcpy(g_browser_panel_position, g_panel_position, sizeof(g_panel_position));
         std::memcpy(g_browser_panel_orientation, g_panel_orientation, sizeof(g_panel_orientation));
-
         g_browser_panel_pose_saved = true;
     }
     else
@@ -417,7 +434,6 @@ void save_active_panel_pose(void)
 
         std::memcpy(g_menu_panel_position, g_panel_position, sizeof(g_panel_position));
         std::memcpy(g_menu_panel_orientation, g_panel_orientation, sizeof(g_panel_orientation));
-
         g_menu_panel_pose_saved = true;
     }
 }
@@ -431,16 +447,14 @@ void switch_active_panel_pose(bool browser_page_active)
     save_active_panel_pose();
     g_active_pose_is_browser = browser_page_active;
     const bool have_saved_pose = browser_page_active ? g_browser_panel_pose_saved : g_menu_panel_pose_saved;
-    
+
     if (have_saved_pose)
     {
 
         const float* position = browser_page_active ? g_browser_panel_position : g_menu_panel_position;
         const float* orientation = browser_page_active ? g_browser_panel_orientation : g_menu_panel_orientation;
-        
         std::memcpy(g_panel_position, position, sizeof(g_panel_position));
         std::memcpy(g_panel_orientation, orientation, sizeof(g_panel_orientation));
-        
         g_panel_pose_initialized = true;
     }
     else
@@ -452,6 +466,218 @@ void switch_active_panel_pose(bool browser_page_active)
     app_log("vr_ui", "Active spatial surface changed to %s (independent pose)",
             browser_page_active ? "Browser" : "VR menu/video controls");
 }
+
+float keyboard_world_scale()
+{
+
+    return std::max(1.0f, g_browser_resolution_scale);
+}
+
+float keyboard_canvas_width_px()
+{
+
+    return static_cast<float>(kKeyboardWidthPx) * keyboard_world_scale();
+}
+
+float keyboard_canvas_height_px()
+{
+
+    return static_cast<float>(kKeyboardHeightPx) * keyboard_world_scale();
+}
+
+float keyboard_world_width_m()
+{
+
+    return kKeyboardWidthM * keyboard_world_scale();
+}
+
+float keyboard_world_height_m()
+{
+
+    return kKeyboardHeightM * keyboard_world_scale();
+}
+
+void initialize_keyboard_panel_pose(void)
+{
+
+    if (g_keyboard_pose_initialized)
+        return;
+
+    if (!g_panel_pose_initialized)
+        ensure_panel_pose_near_head();
+
+    const float local_offset[3] = {0.0f, -0.28f, 0.10f};
+    float world_offset[3] = {};
+    rotate_vector(g_panel_orientation, local_offset, world_offset);
+    for (int axis = 0; axis < 3; ++axis)
+        g_keyboard_position[axis] = g_panel_position[axis] + world_offset[axis];
+    std::memcpy(g_keyboard_orientation, g_panel_orientation, sizeof(g_keyboard_orientation));
+
+    float head_position[3] = {};
+    float head_orientation[4] = {};
+    if (vr_session_get_head_pose(head_position, head_orientation))
+    {
+
+        const float offset[3] = {
+            g_keyboard_position[0] - head_position[0],
+            g_keyboard_position[1] - head_position[1],
+            g_keyboard_position[2] - head_position[2]
+        };
+        g_keyboard_zoom_depth_m = std::clamp(std::sqrt(dot3(offset, offset)), 0.65f, 4.0f);
+    }
+    g_keyboard_pose_initialized = true;
+    app_log("vr_ui", "Independent VR keyboard quad initialized");
+}
+
+void begin_keyboard_panel_positioning(int hand_index, const VrControllerInputState& hand,
+                                      float pixel_x, float pixel_y)
+{
+
+    if (!hand.aim_pose_valid || hand_index < 0 || hand_index > 1)
+        return;
+
+    const float controller_forward[3] = {0.0f, 0.0f, -1.0f};
+    float ray_direction[3] = {};
+    rotate_vector(hand.aim_orientation, controller_forward, ray_direction);
+    const float ray_length = std::sqrt(dot3(ray_direction, ray_direction));
+    if (ray_length < 0.0001f)
+        return;
+    for (float& component : ray_direction) component /= ray_length;
+
+    const float to_keyboard[3] = {
+        g_keyboard_position[0] - hand.aim_position[0],
+        g_keyboard_position[1] - hand.aim_position[1],
+        g_keyboard_position[2] - hand.aim_position[2]
+    };
+    const float local_normal[3] = {0.0f, 0.0f, 1.0f};
+    float keyboard_normal[3] = {};
+    rotate_vector(g_keyboard_orientation, local_normal, keyboard_normal);
+    const float denominator = dot3(ray_direction, keyboard_normal);
+    const float plane_depth = std::fabs(denominator) > 0.0001f
+        ? dot3(to_keyboard, keyboard_normal) / denominator : 0.0f;
+    const float distance = std::sqrt(dot3(to_keyboard, to_keyboard));
+    g_keyboard_positioning_depth_m = std::clamp(plane_depth > 0.25f ? plane_depth : distance,
+                                                0.65f, 4.0f);
+    g_keyboard_positioning_anchor_local[0] =
+        (pixel_x / keyboard_canvas_width_px() - 0.5f) * keyboard_world_width_m();
+    g_keyboard_positioning_anchor_local[1] =
+        (0.5f - pixel_y / keyboard_canvas_height_px()) * keyboard_world_height_m();
+    g_keyboard_panel_positioning = true;
+    g_keyboard_panel_positioning_hand = hand_index;
+    app_log("vr_ui", "Keyboard grab started (%s controller)", hand_index == 0 ? "left" : "right");
+}
+
+void end_keyboard_panel_positioning(void)
+{
+
+    if (g_keyboard_panel_positioning)
+        app_log("vr_ui", "Keyboard grab released");
+    g_keyboard_panel_positioning = false;
+    g_keyboard_panel_positioning_hand = -1;
+}
+
+void update_keyboard_panel_positioning(const VrSessionInputState& input, double input_dt)
+{
+
+    if (!g_keyboard_panel_positioning || g_keyboard_panel_positioning_hand < 0 ||
+        g_keyboard_panel_positioning_hand > 1)
+        return;
+
+    const VrControllerInputState& hand =
+        g_keyboard_panel_positioning_hand == 0 ? input.left : input.right;
+    if (!hand.trigger_down || !hand.aim_pose_valid)
+        return;
+
+    const float raw_depth = strongest_thumbstick_y(input);
+    constexpr float kDepthDeadzone = 0.20f;
+    if (std::fabs(raw_depth) > kDepthDeadzone)
+    {
+
+        const float magnitude = (std::fabs(raw_depth) - kDepthDeadzone) / (1.0f - kDepthDeadzone);
+        const float normalized_depth = std::copysign(magnitude, raw_depth);
+        g_keyboard_positioning_depth_m = std::clamp(
+            g_keyboard_positioning_depth_m - normalized_depth * static_cast<float>(input_dt * 0.90),
+            0.65f, 4.0f);
+    }
+
+    const float controller_forward[3] = {0.0f, 0.0f, -1.0f};
+    float ray_direction[3] = {};
+    rotate_vector(hand.aim_orientation, controller_forward, ray_direction);
+    const float ray_length = std::sqrt(dot3(ray_direction, ray_direction));
+    if (ray_length < 0.0001f)
+        return;
+    for (float& component : ray_direction) component /= ray_length;
+
+    const float ray_anchor[3] = {
+        hand.aim_position[0] + ray_direction[0] * g_keyboard_positioning_depth_m,
+        hand.aim_position[1] + ray_direction[1] * g_keyboard_positioning_depth_m,
+        hand.aim_position[2] + ray_direction[2] * g_keyboard_positioning_depth_m
+    };
+    float head_position[3] = {};
+    float head_orientation[4] = {};
+    if (!vr_session_get_head_pose(head_position, head_orientation))
+        return;
+
+    for (int pass = 0; pass < 4; ++pass)
+    {
+
+        float world_anchor_offset[3] = {};
+        const float local_anchor[3] = {
+            g_keyboard_positioning_anchor_local[0],
+            g_keyboard_positioning_anchor_local[1], 0.0f
+        };
+        rotate_vector(g_keyboard_orientation, local_anchor, world_anchor_offset);
+        for (int axis = 0; axis < 3; ++axis)
+            g_keyboard_position[axis] = ray_anchor[axis] - world_anchor_offset[axis];
+        make_panel_face_viewer(g_keyboard_position, head_position, g_keyboard_orientation);
+    }
+}
+
+void update_keyboard_panel_zoom(const VrSessionInputState& input, double input_dt)
+{
+
+    if (!browser_view_vr_keyboard_active() || g_keyboard_panel_positioning)
+        return;
+
+    const float raw_depth = strongest_thumbstick_y(input);
+    constexpr float kDepthDeadzone = 0.20f;
+    if (std::fabs(raw_depth) <= kDepthDeadzone)
+        return;
+
+    float head_position[3] = {};
+    float head_orientation[4] = {};
+    if (!vr_session_get_head_pose(head_position, head_orientation))
+        return;
+
+    const float offset[3] = {
+        g_keyboard_position[0] - head_position[0],
+        g_keyboard_position[1] - head_position[1],
+        g_keyboard_position[2] - head_position[2]
+    };
+    const float distance = std::sqrt(dot3(offset, offset));
+    if (distance < 0.0001f)
+        return;
+
+    const float magnitude = (std::fabs(raw_depth) - kDepthDeadzone) / (1.0f - kDepthDeadzone);
+    const float normalized_depth = std::copysign(magnitude, raw_depth);
+    g_keyboard_zoom_depth_m = std::clamp(
+        distance - normalized_depth * static_cast<float>(input_dt * 0.90), 0.65f, 4.0f);
+
+    const float inverse_distance = 1.0f / distance;
+    for (int axis = 0; axis < 3; ++axis)
+        g_keyboard_position[axis] = head_position[axis] + offset[axis] * inverse_distance * g_keyboard_zoom_depth_m;
+    make_panel_face_viewer(g_keyboard_position, head_position, g_keyboard_orientation);
+}
+
+bool keyboard_grab_bar_hit(float pixel_x, float pixel_y)
+{
+
+    const float scale = keyboard_world_scale();
+    return pixel_x >= keyboard_canvas_width_px() * 0.40f &&
+           pixel_x <= keyboard_canvas_width_px() * 0.60f &&
+           pixel_y >= keyboard_canvas_height_px() - 48.0f * scale;
+}
+
 
 bool ray_to_panel(const VrControllerInputState& hand, float* pixel_x, float* pixel_y,
                   bool clamp_to_panel_bounds = false, bool allow_outside_panel = false)
@@ -535,6 +761,59 @@ bool ray_to_panel(const VrControllerInputState& hand, float* pixel_x, float* pix
     return true;
 }
 
+bool ray_to_keyboard_panel(const VrControllerInputState& hand, float* pixel_x, float* pixel_y)
+{
+
+    if (!hand.aim_pose_valid || !pixel_x || !pixel_y || !g_keyboard_pose_initialized)
+        return false;
+
+    const float local_forward[3] = {0.0f, 0.0f, -1.0f};
+    const float local_normal[3] = {0.0f, 0.0f, 1.0f};
+    float ray_direction[3] = {};
+    float keyboard_normal[3] = {};
+    rotate_vector(hand.aim_orientation, local_forward, ray_direction);
+    rotate_vector(g_keyboard_orientation, local_normal, keyboard_normal);
+    const float denominator = dot3(ray_direction, keyboard_normal);
+    if (denominator >= -0.0001f)
+        return false;
+
+    const float to_keyboard[3] = {
+        g_keyboard_position[0] - hand.aim_position[0],
+        g_keyboard_position[1] - hand.aim_position[1],
+        g_keyboard_position[2] - hand.aim_position[2]
+    };
+    const float distance = dot3(to_keyboard, keyboard_normal) / denominator;
+    const float width_m = keyboard_world_width_m();
+    const float height_m = keyboard_world_height_m();
+    const float maximum_distance = 5.0f + 0.5f * std::sqrt(width_m * width_m + height_m * height_m);
+    if (distance <= 0.0f || distance > maximum_distance)
+        return false;
+
+    const float world_hit[3] = {
+        hand.aim_position[0] + ray_direction[0] * distance,
+        hand.aim_position[1] + ray_direction[1] * distance,
+        hand.aim_position[2] + ray_direction[2] * distance
+    };
+    const float world_offset[3] = {
+        world_hit[0] - g_keyboard_position[0],
+        world_hit[1] - g_keyboard_position[1],
+        world_hit[2] - g_keyboard_position[2]
+    };
+    const float inverse_orientation[4] = {
+        -g_keyboard_orientation[0], -g_keyboard_orientation[1],
+        -g_keyboard_orientation[2], g_keyboard_orientation[3]
+    };
+    float local_hit[3] = {};
+    rotate_vector(inverse_orientation, world_offset, local_hit);
+    if (std::fabs(local_hit[0]) > width_m * 0.5f ||
+        std::fabs(local_hit[1]) > height_m * 0.5f)
+        return false;
+
+    *pixel_x = (local_hit[0] / width_m + 0.5f) * keyboard_canvas_width_px();
+    *pixel_y = (0.5f - local_hit[1] / height_m) * keyboard_canvas_height_px();
+    return true;
+}
+
 void end_browser_resolution_resize(void)
 {
 
@@ -543,6 +822,9 @@ void end_browser_resolution_resize(void)
 
         app_log("vr_ui", "Browser panel resize ended at %.2fx", g_browser_resolution_scale);
         g_suppress_panel_trigger_until_release = true;
+        g_pointer_filter_initialized = false;
+        g_pointer_fast_motion_was_active = false;
+        g_pointer_catchup_active = false;
     }
     g_browser_resolution_dragging = false;
     g_browser_resolution_drag_hand = -1;
@@ -981,6 +1263,75 @@ bool create_context(void)
     return ok;
 }
 
+bool create_keyboard_context(void)
+{
+
+    ImGuiContext* previous = ImGui::GetCurrentContext();
+    g_keyboard_context = ImGui::CreateContext();
+    ImGui::SetCurrentContext(g_keyboard_context);
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.LogFilename = nullptr;
+    io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+    ui_apply_style();
+    const bool ok = ImGui_ImplOpenGL3_Init("#version 130");
+    if (!ok)
+    {
+
+        ImGui::DestroyContext(g_keyboard_context);
+        g_keyboard_context = nullptr;
+    }
+    ImGui::SetCurrentContext(previous);
+    return ok;
+}
+
+void render_keyboard_overlay(double delta_time, bool pointer_visible,
+                             float pointer_x, float pointer_y, bool pointer_pressed)
+{
+
+    if (!g_keyboard_context || !browser_view_vr_keyboard_active())
+        return;
+
+    const float scale = keyboard_world_scale();
+    ImGuiContext* previous = ImGui::GetCurrentContext();
+    ImGui::SetCurrentContext(g_keyboard_context);
+    ImGuiIO& io = ImGui::GetIO();
+    io.DeltaTime = static_cast<float>(std::clamp(delta_time, 0.001, 0.25));
+    io.DisplaySize = ImVec2(kKeyboardWidthPx * scale, kKeyboardHeightPx * scale);
+    io.DisplayFramebufferScale = ImVec2(1.0f / scale, 1.0f / scale);
+    ImGui_ImplOpenGL3_NewFrame();
+    ImGui::NewFrame();
+    browser_view_vr_keyboard_draw(io.DisplaySize.x, io.DisplaySize.y);
+    if (pointer_visible)
+    {
+
+        ImDrawList* draw = ImGui::GetForegroundDrawList();
+        const ImVec2 cursor(pointer_x, pointer_y);
+        const ImU32 accent = pointer_pressed
+            ? IM_COL32(255, 187, 92, 255)
+            : IM_COL32(91, 190, 255, 255);
+        draw->AddCircleFilled(cursor, 11.0f * scale, IM_COL32(4, 9, 18, 220), 24);
+        draw->AddCircle(cursor, 10.0f * scale, IM_COL32(245, 249, 255, 250), 24, 2.0f * scale);
+        draw->AddCircleFilled(cursor, 3.5f * scale, accent, 16);
+        draw->AddLine(ImVec2(cursor.x - 15.0f * scale, cursor.y),
+                      ImVec2(cursor.x - 7.0f * scale, cursor.y), accent, 1.5f * scale);
+        draw->AddLine(ImVec2(cursor.x + 7.0f * scale, cursor.y),
+                      ImVec2(cursor.x + 15.0f * scale, cursor.y), accent, 1.5f * scale);
+        draw->AddLine(ImVec2(cursor.x, cursor.y - 15.0f * scale),
+                      ImVec2(cursor.x, cursor.y - 7.0f * scale), accent, 1.5f * scale);
+        draw->AddLine(ImVec2(cursor.x, cursor.y + 7.0f * scale),
+                      ImVec2(cursor.x, cursor.y + 15.0f * scale), accent, 1.5f * scale);
+    }
+    ImGui::Render();
+    if (vr_session_keyboard_begin(kKeyboardWidthPx, kKeyboardHeightPx))
+    {
+
+        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+        vr_session_keyboard_end();
+    }
+    ImGui::SetCurrentContext(previous);
+}
+
 }
 
 void vr_ui_render(void)
@@ -1028,6 +1379,8 @@ void vr_ui_render(void)
         browser_view_set_capture_visible(browser_view_is_open());
         end_video_view_drag();
         end_browser_panel_positioning();
+        end_keyboard_panel_positioning();
+        vr_session_set_keyboard(false, nullptr, nullptr, 0.0f, 0.0f);
         g_previous_left_trigger = false;
         g_previous_right_trigger = false;
         ui_vr_ar_color_sampling_cancel();
@@ -1041,6 +1394,8 @@ void vr_ui_render(void)
             g_active_pose_is_browser = false;
             g_menu_panel_pose_saved = false;
             g_browser_panel_pose_saved = false;
+            g_keyboard_pose_initialized = false;
+            g_previous_keyboard_active = false;
         }
 
         g_session_was_running = false;
@@ -1056,6 +1411,11 @@ void vr_ui_render(void)
         g_active_pose_is_browser = false;
         g_menu_panel_pose_saved = false;
         g_browser_panel_pose_saved = false;
+        g_keyboard_pose_initialized = false;
+        g_previous_keyboard_active = false;
+        g_keyboard_panel_positioning = false;
+        g_keyboard_panel_positioning_hand = -1;
+        g_last_keyboard_mouse_down = false;
         g_visibility_initialized = false;
 
         app_log("vr_ui", "New VR session; floating menu starts hidden");
@@ -1069,6 +1429,11 @@ void vr_ui_render(void)
         g_failed = true;
         app_log("vr_ui", "Failed to initialize the VR panel ImGui context; VR panel disabled");
         return;
+    }
+    if (!g_keyboard_context && !create_keyboard_context())
+    {
+
+        app_log("vr_ui", "Failed to initialize the independent VR keyboard ImGui context");
     }
 
     ImGuiContext* previous = ImGui::GetCurrentContext();
@@ -1087,7 +1452,9 @@ void vr_ui_render(void)
         }
     }
 
-    if (vr_session_consume_panel_toggle())
+    const bool panel_toggle_pressed = vr_session_consume_panel_toggle();
+    const bool keyboard_active_before_input = browser_view_vr_keyboard_active();
+    if (panel_toggle_pressed && !keyboard_active_before_input)
     {
 
         if (ui_vr_ar_color_sampling_active())
@@ -1124,7 +1491,8 @@ void vr_ui_render(void)
         }
     }
 
-    const bool pause_action_pressed = vr_session_consume_pause();
+    const bool pause_action_pressed = vr_session_consume_pause() &&
+        !keyboard_active_before_input;
     
     if (pause_action_pressed && ui_vr_ar_color_sampling_active())
     {
@@ -1163,7 +1531,17 @@ void vr_ui_render(void)
     }
 
     const bool browser_page_active = ui_vr_browser_page_active();
+    const bool keyboard_active = browser_view_vr_keyboard_active();
+    if (keyboard_active != g_previous_keyboard_active)
+    {
+
+        g_pointer_filter_initialized = false;
+        g_pointer_hand_initialized = false;
+        g_previous_keyboard_active = keyboard_active;
+    }
     switch_active_panel_pose(browser_page_active);
+    if (keyboard_active)
+        initialize_keyboard_panel_pose();
 
     if (g_panel_visible)
     {
@@ -1221,6 +1599,11 @@ void vr_ui_render(void)
     if (input_dt < 0.001) input_dt = 0.001;
     if (input_dt > 0.05) input_dt = 0.05;
     g_last_input_poll = input_now;
+    if (keyboard_active)
+    {
+
+        update_keyboard_panel_zoom(input, input_dt);
+    }
 
     const bool left_pressed_edge = input.left.trigger_down && !g_previous_left_trigger;
     const bool right_pressed_edge = input.right.trigger_down && !g_previous_right_trigger;
@@ -1230,6 +1613,18 @@ void vr_ui_render(void)
     g_previous_right_trigger = input.right.trigger_down;
 
     const bool ar_sampling_mode = ui_vr_ar_color_sampling_active();
+    if (keyboard_active)
+    {
+
+        end_video_view_drag();
+        end_browser_panel_positioning();
+        end_browser_resolution_resize();
+        g_browser_pointer_drag_captured = false;
+        g_browser_pointer_drag_hand = -1;
+        g_browser_resolution_hover_corner = 0;
+        g_pending_scroll_delta = 0.0f;
+        g_thumbstick_scroll_active = false;
+    }
     browser_view_set_capture_visible(g_panel_visible && browser_page_active && browser_view_is_open());
     if (!browser_page_active)
     {
@@ -1238,7 +1633,7 @@ void vr_ui_render(void)
         end_browser_resolution_resize();
         g_browser_resolution_hover_corner = 0;
     }
-    if (ar_sampling_mode)
+    if (ar_sampling_mode && !keyboard_active)
     {
 
         end_video_view_drag();
@@ -1402,7 +1797,7 @@ void vr_ui_render(void)
         }
     }
 
-    if (!g_panel_visible && !ar_sampling_mode)
+    if (!g_panel_visible && !ar_sampling_mode && !keyboard_active)
     {
 
         const float left_zoom = std::isfinite(input.left.thumbstick_y) ? input.left.thumbstick_y : 0.0f;
@@ -1428,8 +1823,12 @@ void vr_ui_render(void)
     float left_y = 0.0f;
     float right_x = 0.0f;
     float right_y = 0.0f;
-    bool left_hit = !ar_sampling_mode && ray_to_panel(input.left, &left_x, &left_y);
-    bool right_hit = !ar_sampling_mode && ray_to_panel(input.right, &right_x, &right_y);
+    bool left_hit = !ar_sampling_mode && (keyboard_active
+        ? ray_to_keyboard_panel(input.left, &left_x, &left_y)
+        : ray_to_panel(input.left, &left_x, &left_y));
+    bool right_hit = !ar_sampling_mode && (keyboard_active
+        ? ray_to_keyboard_panel(input.right, &right_x, &right_y)
+        : ray_to_panel(input.right, &right_x, &right_y));
 
     if (g_browser_pointer_drag_captured &&
         (!browser_page_active || !g_panel_visible || ar_sampling_mode))
@@ -1468,11 +1867,46 @@ void vr_ui_render(void)
     const VrControllerInputState* active_hand = g_active_left_hand ? &input.left : &input.right;
     bool active_pressed_edge = active_hand_index == 0 ? left_pressed_edge : right_pressed_edge;
 
-    g_browser_resolution_hover_corner = browser_page_active && g_panel_visible && !ar_sampling_mode &&
+    if (keyboard_active && !g_keyboard_panel_positioning && pointer_hit && active_pressed_edge &&
+        active_hand->trigger_down && keyboard_grab_bar_hit(raw_pointer_x, raw_pointer_y))
+    {
+
+        begin_keyboard_panel_positioning(active_hand_index, *active_hand, raw_pointer_x, raw_pointer_y);
+        g_suppress_panel_trigger_until_release = true;
+    }
+
+    if (g_keyboard_panel_positioning)
+    {
+
+        const VrControllerInputState& placement_hand =
+            g_keyboard_panel_positioning_hand == 0 ? input.left : input.right;
+        if (!placement_hand.trigger_down || !keyboard_active)
+        {
+
+            end_keyboard_panel_positioning();
+            g_suppress_panel_trigger_until_release = true;
+        }
+        else
+        {
+
+            update_keyboard_panel_positioning(input, input_dt);
+            active_hand_index = g_keyboard_panel_positioning_hand;
+            active_hand = active_hand_index == 0 ? &input.left : &input.right;
+            g_active_left_hand = active_hand_index == 0;
+            left_hit = ray_to_keyboard_panel(input.left, &left_x, &left_y);
+            right_hit = ray_to_keyboard_panel(input.right, &right_x, &right_y);
+            pointer_hit = active_hand_index == 0 ? left_hit : right_hit;
+            raw_pointer_x = active_hand_index == 0 ? left_x : right_x;
+            raw_pointer_y = active_hand_index == 0 ? left_y : right_y;
+            active_pressed_edge = false;
+        }
+    }
+
+    g_browser_resolution_hover_corner = browser_page_active && g_panel_visible && !keyboard_active && !ar_sampling_mode &&
         !g_browser_panel_positioning && !g_browser_pointer_drag_captured && pointer_hit
         ? browser_resolution_handle(raw_pointer_x, raw_pointer_y) : 0;
 
-    if (browser_page_active && g_panel_visible && !ar_sampling_mode &&
+    if (browser_page_active && g_panel_visible && !keyboard_active && !ar_sampling_mode &&
         !g_browser_panel_positioning && !g_browser_pointer_drag_captured && !g_browser_resolution_dragging &&
         pointer_hit && active_pressed_edge && active_hand->trigger_down &&
         g_browser_resolution_hover_corner != 0)
@@ -1534,6 +1968,9 @@ void vr_ui_render(void)
                 {
 
                     g_browser_resolution_scale = stepped_scale;
+                    g_pointer_filter_initialized = false;
+                    g_pointer_fast_motion_was_active = false;
+                    g_pointer_catchup_active = false;
                     app_log("vr_ui", "Browser VR panel scale set to %.2fx (framebuffer %dx%d)",
                             g_browser_resolution_scale,
                             static_cast<int>(std::lround(kPanelWidthPx *
@@ -1560,7 +1997,7 @@ void vr_ui_render(void)
         }
     }
 
-    if (browser_page_active && g_panel_visible && !ar_sampling_mode && !g_browser_resolution_dragging &&
+    if (browser_page_active && g_panel_visible && !keyboard_active && !ar_sampling_mode && !g_browser_resolution_dragging &&
         !g_browser_panel_positioning && pointer_hit && active_pressed_edge && active_hand->trigger_down &&
         browser_panel_position_handle(raw_pointer_x, raw_pointer_y))
     {
@@ -1595,7 +2032,7 @@ void vr_ui_render(void)
     if (!input.left.trigger_down && !input.right.trigger_down)
         g_suppress_panel_trigger_until_release = false;
 
-    if (browser_page_active && g_panel_visible && !ar_sampling_mode && !g_browser_resolution_dragging &&
+    if (browser_page_active && g_panel_visible && !keyboard_active && !ar_sampling_mode && !g_browser_resolution_dragging &&
         !g_browser_panel_positioning && !g_suppress_panel_trigger_until_release &&
         !g_browser_pointer_drag_captured && pointer_hit && active_pressed_edge &&
         active_hand->trigger_down)
@@ -1609,7 +2046,7 @@ void vr_ui_render(void)
                 active_hand_index == 0 ? "left" : "right");
     }
 
-    if (g_browser_pointer_drag_captured)
+    if (!keyboard_active && g_browser_pointer_drag_captured)
     {
 
         g_active_left_hand = (g_browser_pointer_drag_hand == 0);
@@ -1634,7 +2071,7 @@ void vr_ui_render(void)
     g_pointer_hand_initialized = true;
     g_last_pointer_left_hand = g_active_left_hand;
     
-    if (!pointer_hit || !g_panel_visible)
+    if (!pointer_hit || (!keyboard_active && !g_panel_visible))
     {
 
         g_pointer_filter_initialized = false;
@@ -1696,11 +2133,11 @@ void vr_ui_render(void)
     }
     const float pointer_x = g_smoothed_pointer_x;
     const float pointer_y = g_smoothed_pointer_y;
-    const bool mouse_down = g_panel_visible && pointer_hit && active_hand->trigger_down &&
+    const bool mouse_down = !keyboard_active && g_panel_visible && pointer_hit && active_hand->trigger_down &&
                             !g_suppress_panel_trigger_until_release && !g_browser_panel_positioning &&
                             !g_browser_resolution_dragging;
 
-    if (g_panel_visible && pointer_hit)
+    if (g_panel_visible && pointer_hit && !keyboard_active)
     {
 
         io.AddMousePosEvent(pointer_x, pointer_y);
@@ -1717,7 +2154,28 @@ void vr_ui_render(void)
         io.AddMouseButtonEvent(0, mouse_down);
         g_last_mouse_down = mouse_down;
     }
-    
+
+    if (g_keyboard_context)
+    {
+
+        ImGui::SetCurrentContext(g_keyboard_context);
+        ImGuiIO& keyboard_io = ImGui::GetIO();
+        if (keyboard_active && pointer_hit && !keyboard_grab_bar_hit(pointer_x, pointer_y))
+            keyboard_io.AddMousePosEvent(pointer_x, pointer_y);
+        else
+            keyboard_io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+        const bool keyboard_mouse_down = keyboard_active && pointer_hit && active_hand->trigger_down &&
+            !g_keyboard_panel_positioning && !keyboard_grab_bar_hit(pointer_x, pointer_y) &&
+            !g_suppress_panel_trigger_until_release;
+        if (keyboard_mouse_down != g_last_keyboard_mouse_down)
+        {
+
+            keyboard_io.AddMouseButtonEvent(0, keyboard_mouse_down);
+            g_last_keyboard_mouse_down = keyboard_mouse_down;
+        }
+        ImGui::SetCurrentContext(g_context);
+    }
+
     if (g_browser_pointer_drag_captured && !active_hand->trigger_down)
     {
 
@@ -1730,7 +2188,7 @@ void vr_ui_render(void)
     constexpr float kScrollRate = 18.0f;
     const float raw_scroll = active_hand->thumbstick_y;
     const float raw_scroll_magnitude = std::fabs(raw_scroll);
-    const bool scroll_active = g_panel_visible && pointer_hit && !g_browser_panel_positioning &&
+    const bool scroll_active = !keyboard_active && g_panel_visible && pointer_hit && !g_browser_panel_positioning &&
                                !g_browser_pointer_drag_captured && !g_browser_resolution_dragging &&
                                std::isfinite(raw_scroll) &&
                                raw_scroll_magnitude > kScrollDeadzone;
@@ -1764,6 +2222,11 @@ void vr_ui_render(void)
 
     vr_session_set_panel(g_panel_visible, g_panel_position, g_panel_orientation,
                          panel_world_width_m(), panel_world_height_m());
+    vr_session_set_keyboard(keyboard_active, g_keyboard_position, g_keyboard_orientation,
+                            keyboard_world_width_m(), keyboard_world_height_m());
+    if (keyboard_active && g_keyboard_context)
+        render_keyboard_overlay(input_dt, pointer_hit, pointer_x, pointer_y,
+                                active_hand->trigger_down && !g_keyboard_panel_positioning);
     if (!g_panel_visible)
     {
 
@@ -1820,13 +2283,13 @@ void vr_ui_render(void)
         app_log("vr_ui", "Play selected; video resumed and VR panel hidden");
     }
     
-    if (browser_page_active && g_panel_visible)
+    if (browser_page_active && g_panel_visible && !keyboard_active)
     {
 
         draw_browser_resolution_handles();
     }
 
-    if (pointer_hit)
+    if (pointer_hit && !keyboard_active)
     {
 
         ImDrawList* foreground = ImGui::GetForegroundDrawList();
@@ -1903,8 +2366,13 @@ void vr_ui_shutdown(void)
     g_active_pose_is_browser = false;
     g_menu_panel_pose_saved = false;
     g_browser_panel_pose_saved = false;
+    g_keyboard_pose_initialized = false;
+    g_previous_keyboard_active = false;
+    end_keyboard_panel_positioning();
+    g_last_keyboard_mouse_down = false;
+    vr_session_set_keyboard(false, nullptr, nullptr, 0.0f, 0.0f);
 
-    if (!g_context)
+    if (!g_context && !g_keyboard_context)
     {
 
         return;
@@ -1912,14 +2380,27 @@ void vr_ui_shutdown(void)
 
     ImGuiContext* previous = ImGui::GetCurrentContext();
     ImGuiContext* context = g_context;
+    ImGuiContext* keyboard_context = g_keyboard_context;
     g_context = nullptr;
+    g_keyboard_context = nullptr;
     g_pointer_filter_initialized = false;
     g_pointer_hand_initialized = false;
     g_thumbstick_scroll_active = false;
     g_pending_scroll_delta = 0.0f;
     end_video_view_drag();
-    ImGui::SetCurrentContext(context);
-    ImGui_ImplOpenGL3_Shutdown();
-    ImGui::DestroyContext(context);
-    ImGui::SetCurrentContext(previous == context ? nullptr : previous);
+    if (keyboard_context)
+    {
+
+        ImGui::SetCurrentContext(keyboard_context);
+        ImGui_ImplOpenGL3_Shutdown();
+        ImGui::DestroyContext(keyboard_context);
+    }
+    if (context)
+    {
+
+        ImGui::SetCurrentContext(context);
+        ImGui_ImplOpenGL3_Shutdown();
+        ImGui::DestroyContext(context);
+    }
+    ImGui::SetCurrentContext(previous == context || previous == keyboard_context ? nullptr : previous);
 }

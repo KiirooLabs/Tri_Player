@@ -103,13 +103,20 @@ namespace
 
     std::unordered_map<std::string, std::string> g_frame_origins;
 
+    std::unordered_map<std::string, std::string> g_network_request_urls;
+
     std::unordered_set<std::string> g_fullscreen_permission_pairs;
+
+    std::unordered_set<std::string> g_webxr_permission_pairs;
+
+    std::atomic<std::uint32_t> g_webxr_events{0};
 
     std::mutex g_fullscreen_context_mutex;
 
     std::unordered_map<int, bool> g_fullscreen_context_states;
 
     constexpr const char* kFullscreenBindingName = "__triPlayerFullscreenChanged";
+    constexpr const char* kWebXrBindingName = "__triPlayerWebXrChanged";
     constexpr const char* kFullscreenMonitorScript = R"JS(
     (() => {
         const report = () => {
@@ -135,10 +142,86 @@ namespace
     })();
     )JS";
 
+    constexpr const char* kWebXrMonitorScript = R"JS(
+    (() => {
+        const xr = navigator.xr;
+        if (!xr || xr.__triPlayerWebXrMonitorInstalled) return;
+        const original = xr.requestSession;
+        if (typeof original !== "function") return;
+        const report = state => {
+            try {
+                if (typeof window.__triPlayerWebXrChanged === "function") {
+                    window.__triPlayerWebXrChanged(state);
+                }
+            } catch (_) {}
+        };
+        const wrapped = function(mode, options) {
+            if (mode !== "immersive-vr") return original.apply(this, arguments);
+            report("request");
+            let request;
+            try {
+                request = original.apply(this, arguments);
+            } catch (error) {
+                report("failed");
+                throw error;
+            }
+            return request.then(session => {
+                report("started");
+                let ended = false;
+                const finish = () => {
+                    if (ended) return;
+                    ended = true;
+                    report("ended");
+                };
+                session.addEventListener("end", finish, { once: true });
+                window.addEventListener("pagehide", finish, { once: true });
+                return session;
+            }, error => {
+                report("failed");
+                throw error;
+            });
+        };
+        try {
+            Object.defineProperty(xr, "requestSession", {
+                configurable: true,
+                writable: true,
+                value: wrapped
+            });
+        } catch (_) {
+            try { xr.requestSession = wrapped; } catch (_) {}
+        }
+        if (xr.requestSession === wrapped) {
+            try {
+                Object.defineProperty(xr, "__triPlayerWebXrMonitorInstalled", { value: true });
+            } catch (_) {}
+        }
+    })();
+    )JS";
+
     void set_status(const char* status)
     {
 
         browser_view_set_connection_status(status ? status : "");
+    }
+
+    std::string diagnostic_url(const std::string& url)
+    {
+
+        const size_t scheme_end = url.find("://");
+        const size_t authority_begin = scheme_end == std::string::npos ? 0 : scheme_end + 3;
+        const size_t path_begin = url.find('/', authority_begin);
+        const size_t query_begin = url.find_first_of("?#", path_begin == std::string::npos ? url.size() : path_begin);
+        return url.substr(0, query_begin == std::string::npos ? std::string::npos : query_begin);
+    }
+
+    bool is_cloudflare_url(const std::string& url)
+    {
+
+        std::string lower = url;
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return lower.find("cloudflare") != std::string::npos ||
+            lower.find("/cdn-cgi/") != std::string::npos;
     }
 
     bool http_get_local(int port, const wchar_t* path, std::string& body)
@@ -590,6 +673,29 @@ namespace
                 }
             });
 
+        queue_command("Runtime.addBinding", Json{{"name", kWebXrBindingName}}, session_id,
+            [](const Json& response)
+            {
+
+                if (response.contains("error"))
+                {
+
+                    app_log("cdp", "Could not install the WebXR state binding");
+                }
+            });
+
+        queue_command("Page.addScriptToEvaluateOnNewDocument",
+                    Json{{"source", kWebXrMonitorScript}}, session_id,
+            [](const Json& response)
+            {
+
+                if (response.contains("error"))
+                {
+
+                    app_log("cdp", "Could not install WebXR monitoring for new documents");
+                }
+            });
+
         queue_command("Page.addScriptToEvaluateOnNewDocument",
                     Json{{"source", kFullscreenMonitorScript}}, session_id,
             [](const Json& response)
@@ -725,6 +831,65 @@ namespace
         {
 
             g_fullscreen_permission_pairs.erase(key);
+        }
+    }
+
+    void queue_webxr_permissions(const std::string& embedding_origin,
+                                  const std::string& embedded_origin = {})
+    {
+
+        if (embedding_origin.empty())
+        {
+
+            return;
+        }
+
+        const std::string key = embedding_origin + "\n" + embedded_origin;
+        if (!g_webxr_permission_pairs.insert(key).second)
+        {
+
+            return;
+        }
+
+        for (const char* permission : {"vr", "hand-tracking"})
+        {
+
+            Json params = {
+                {"permission", Json{{"name", permission}}},
+                {"setting", "granted"},
+                {"origin", embedding_origin}
+            };
+
+            if (!embedded_origin.empty() && embedded_origin != embedding_origin)
+            {
+
+                params["embeddedOrigin"] = embedded_origin;
+            }
+
+            if (queue_command("Browser.setPermission", params, {},
+                [permission, embedding_origin, embedded_origin](const Json& response)
+                {
+
+                    if (response.contains("error"))
+                    {
+
+                        app_log("cdp", "Could not pre-authorize WebXR %s permission for %s%s%s",
+                                permission, embedding_origin.c_str(),
+                                embedded_origin.empty() ? "" : " embedding ",
+                                embedded_origin.c_str());
+                        return;
+                    }
+
+                    app_log("cdp", "WebXR %s permission granted for %s%s%s",
+                            permission, embedding_origin.c_str(),
+                            embedded_origin.empty() ? "" : " embedding ",
+                            embedded_origin.c_str());
+                }) == 0)
+            {
+
+                app_log("cdp", "Could not queue WebXR %s permission for %s",
+                        permission, embedding_origin.c_str());
+            }
         }
     }
 
@@ -976,7 +1141,101 @@ namespace
 
         const std::string method = message["method"].get<std::string>();
 
-        if (method == "Target.targetCreated")
+        if (method == "Network.requestWillBeSent")
+        {
+
+            const Json params = message.value("params", Json::object());
+            const std::string request_id = params.value("requestId", "");
+            const Json request = params.value("request", Json::object());
+            const std::string url = request.value("url", "");
+            if (!request_id.empty() && !url.empty())
+            {
+
+                g_network_request_urls[request_id] = url;
+                if (g_network_request_urls.size() > 500)
+                {
+
+                    g_network_request_urls.clear();
+                    g_network_request_urls[request_id] = url;
+                }
+                if (is_cloudflare_url(url))
+                {
+
+                    app_log("cdp", "Challenge request: %s", diagnostic_url(url).c_str());
+                }
+            }
+        }
+        else if (method == "Network.responseReceived")
+        {
+
+            const Json params = message.value("params", Json::object());
+            const Json response = params.value("response", Json::object());
+            const std::string url = response.value("url", "");
+            const int status = response.value("status", 0);
+            if (!url.empty() && (status >= 400 || is_cloudflare_url(url)))
+            {
+
+                app_log("cdp", "Network response %d: %s", status, diagnostic_url(url).c_str());
+            }
+        }
+        else if (method == "Network.loadingFailed")
+        {
+
+            const Json params = message.value("params", Json::object());
+            const std::string request_id = params.value("requestId", "");
+            const auto request = g_network_request_urls.find(request_id);
+            const std::string url = request == g_network_request_urls.end() ? std::string{} : request->second;
+            const std::string error = params.value("errorText", "unknown error");
+            const std::string blocked_reason = params.value("blockedReason", "");
+            app_log("cdp", "Network request failed: %s error=%s blocked=%s",
+                    diagnostic_url(url).c_str(), error.c_str(), blocked_reason.c_str());
+            if (request != g_network_request_urls.end())
+            {
+
+                g_network_request_urls.erase(request);
+            }
+        }
+        else if (method == "Network.requestWillBeSentExtraInfo" ||
+                method == "Network.responseReceivedExtraInfo")
+        {
+
+            const Json params = message.value("params", Json::object());
+            const Json blocked_cookies = method == "Network.requestWillBeSentExtraInfo"
+                ? params.value("associatedCookies", Json::array())
+                : params.value("blockedCookies", Json::array());
+            if (blocked_cookies.is_array() && !blocked_cookies.empty())
+            {
+
+                const std::string request_id = params.value("requestId", "");
+                const auto request = g_network_request_urls.find(request_id);
+                const std::string url = request == g_network_request_urls.end() ? std::string{} : request->second;
+                for (const Json& cookie : blocked_cookies)
+                {
+
+                    const Json reasons = cookie.value("blockedReasons", Json::array());
+                    std::string reason_text;
+                    if (reasons.is_array())
+                    {
+
+                        for (const Json& reason : reasons)
+                        {
+
+                            if (!reason_text.empty()) reason_text += ",";
+                            if (reason.is_string()) reason_text += reason.get<std::string>();
+                        }
+                    }
+                    app_log("cdp", "Browser blocked a cookie for %s reasons=%s",
+                            diagnostic_url(url).c_str(), reason_text.c_str());
+                }
+            }
+        }
+        else if (method == "Network.loadingFinished")
+        {
+
+            const std::string request_id = message.value("params", Json::object()).value("requestId", "");
+            g_network_request_urls.erase(request_id);
+        }
+        else if (method == "Target.targetCreated")
         {
 
             const Json params = message.value("params", Json::object());
@@ -1021,6 +1280,53 @@ namespace
                     }
 
                     publish_fullscreen_context_state();
+                }
+            }
+            else if (params.value("name", std::string{}) == kWebXrBindingName)
+            {
+
+                const std::string payload = params.value("payload", "");
+                if (payload == "request")
+                {
+
+                    g_webxr_events.fetch_or(1u);
+                }
+                else if (payload == "started")
+                {
+
+                    g_webxr_events.fetch_or(2u);
+                }
+                else if (payload == "ended")
+                {
+
+                    g_webxr_events.fetch_or(4u);
+                }
+                else if (payload == "failed")
+                {
+
+                    g_webxr_events.fetch_or(8u);
+                }
+            }
+        }
+        else if (method == "Runtime.executionContextCreated")
+        {
+
+            const Json context = message.value("params", Json::object())
+                                         .value("context", Json::object());
+            const Json aux_data = context.value("auxData", Json::object());
+            const int context_id = context.value("id", 0);
+
+            if (context_id > 0 && aux_data.value("isDefault", false))
+            {
+
+                const std::string session = current_session_id();
+                if (!session.empty())
+                {
+
+                    queue_command("Runtime.evaluate",
+                        Json{{"expression", kWebXrMonitorScript},
+                            {"contextId", context_id}, {"returnByValue", true}},
+                        session);
                 }
             }
         }
@@ -1074,6 +1380,7 @@ namespace
                     g_frame_origins[frame_id] = frame_origin;
 
                     queue_fullscreen_permission(frame_origin);
+                    queue_webxr_permissions(frame_origin);
                 }
                 else
                 {
@@ -1088,6 +1395,7 @@ namespace
                     {
 
                         queue_fullscreen_permission(parent_origin, frame_origin);
+                        queue_webxr_permissions(parent_origin, frame_origin);
                     }
                 }
             }
@@ -1130,6 +1438,23 @@ namespace
 
                             const std::string title = value.get<std::string>();
                             browser_view_set_current_title(title.c_str());
+                        }
+                    });
+
+                queue_command("Runtime.evaluate",
+                    Json{{"expression", "JSON.stringify({cookieEnabled:navigator.cookieEnabled,localStorage:(()=>{try{return !!window.localStorage}catch(e){return false}})(),sessionStorage:(()=>{try{return !!window.sessionStorage}catch(e){return false}})(),indexedDB:typeof indexedDB!=='undefined',userAgent:navigator.userAgent})"},
+                        {"returnByValue", true}}, session,
+                    [](const Json& storage_response)
+                    {
+
+                        if (storage_response.contains("error")) return;
+                        const Json result = storage_response.value("result", Json::object())
+                                                            .value("result", Json::object());
+                        const Json value = result.value("value", Json());
+                        if (value.is_string())
+                        {
+
+                            app_log("cdp", "Browser capability check: %s", value.get<std::string>().c_str());
                         }
                     });
             }
@@ -1437,6 +1762,17 @@ namespace
                                 g_loading.store(false);
                                 g_capture_start_attempted.store(false);
 
+                                queue_command("Network.enable", Json::object(), session_id,
+                                    [](const Json& network_response)
+                                    {
+
+                                        if (network_response.contains("error"))
+                                        {
+
+                                            app_log("cdp", "Could not enable Network diagnostics");
+                                        }
+                                    });
+
                                 reset_fullscreen_context_states();
                                 install_page_fullscreen_monitor(session_id);
 
@@ -1508,6 +1844,8 @@ namespace
                                 {
 
                                     browser_view_set_current_url(frame["url"].get<std::string>().c_str());
+                                    queue_webxr_permissions(
+                                        serialized_origin_from_url(frame["url"].get<std::string>()));
                                 }
                             });
                     });
@@ -1543,6 +1881,8 @@ namespace
         g_main_frame_origin.clear();
         g_frame_origins.clear();
         g_fullscreen_permission_pairs.clear();
+        g_webxr_permission_pairs.clear();
+        g_webxr_events.store(0);
 
         reset_fullscreen_context_states();
 
@@ -1794,6 +2134,7 @@ bool cdp_client_start(const std::wstring& profile_directory)
     g_capture_requested.store(false);
     g_capture_start_attempted.store(false);
     g_socket_ended.store(false);
+    g_webxr_events.store(0);
     g_running.store(true);
     g_worker = std::thread(worker_main, profile_directory);
 
@@ -1831,6 +2172,7 @@ void cdp_client_stop(void)
     g_screencast_started.store(false);
     g_capture_requested.store(false);
     g_capture_start_attempted.store(false);
+    g_webxr_events.store(0);
 
     reset_fullscreen_context_states();
     invalidate_viewport_match_state();
@@ -1859,6 +2201,12 @@ bool cdp_client_is_loading(void)
 {
 
     return g_loading.load();
+}
+
+std::uint32_t cdp_client_consume_webxr_events(void)
+{
+
+    return g_webxr_events.exchange(0);
 }
 
 bool cdp_client_get_viewport_size(int* width, int* height)
@@ -2114,7 +2462,9 @@ bool cdp_client_query_focused_editable(CdpFocusedEditableCallback callback)
     static const char* expression = R"JS((async () => {
         const clearPinnedSelection = () => {
             const pin = window.__triPlayerKeyboardSelectionPin;
-            if (pin) {
+            if (pin && typeof pin.cleanup === 'function') {
+                pin.cleanup();
+            } else if (pin) {
                 try { pin.el.removeEventListener('blur', pin.onBlur); } catch (_) {}
                 try { window.removeEventListener('blur', pin.onWindowBlur); } catch (_) {}
                 try { pin.el.removeAttribute('data-tri-player-keyboard-selection'); } catch (_) {}
@@ -2172,13 +2522,13 @@ bool cdp_client_query_focused_editable(CdpFocusedEditableCallback callback)
             }
         }
 
-        // Keep a drag-highlight visibly selected while the separate SteamVR
-        // overlay is open. Chromium preserves selectionStart/End on blur, but
+        // Keep a drag-highlight visibly selected while the in-app VR
+        // keyboard is open. Chromium preserves selectionStart/End on blur, but
         // normally hides the visual highlight; refocus and restore the exact
         // captured range until the first text update is applied.
         if (!password && selectionEndUtf16 > selectionStartUtf16) {
             // Keep a strong, visible selection color even when the browser
-            // surface temporarily loses native focus to the SteamVR overlay.
+            // surface temporarily loses native focus to the in-app VR keyboard.
             const selectionStyleId = '__triPlayerKeyboardSelectionStyle';
             let selectionStyle = document.getElementById(selectionStyleId);
             if (!selectionStyle) {
@@ -2195,19 +2545,118 @@ bool cdp_client_query_focused_editable(CdpFocusedEditableCallback callback)
             }
             el.setAttribute('data-tri-player-keyboard-selection', '1');
             const pin = { el, start: selectionStartUtf16, end: selectionEndUtf16,
-                          onBlur: null, onWindowBlur: null };
+                          onBlur: null, onWindowBlur: null, onScroll: null,
+                          onResize: null, overlays: [] };
+            const updateVisual = () => {
+                if (window.__triPlayerKeyboardSelectionPin !== pin || !el.isConnected) return;
+                for (const overlay of pin.overlays) overlay.remove();
+                pin.overlays = [];
+                const style = getComputedStyle(el);
+                const fieldRect = el.getBoundingClientRect();
+                const borderLeft = parseFloat(style.borderLeftWidth) || 0;
+                const borderTop = parseFloat(style.borderTopWidth) || 0;
+                const borderRight = parseFloat(style.borderRightWidth) || 0;
+                const borderBottom = parseFloat(style.borderBottomWidth) || 0;
+                const paddingLeft = parseFloat(style.paddingLeft) || 0;
+                const paddingRight = parseFloat(style.paddingRight) || 0;
+                const paddingTop = parseFloat(style.paddingTop) || 0;
+                const paddingBottom = parseFloat(style.paddingBottom) || 0;
+                const contentWidth = Math.max(1, el.clientWidth - paddingLeft - paddingRight);
+                const mirror = document.createElement('div');
+                mirror.style.position = 'fixed';
+                mirror.style.left = '-100000px';
+                mirror.style.top = '0';
+                mirror.style.width = contentWidth + 'px';
+                mirror.style.margin = '0';
+                mirror.style.padding = '0';
+                mirror.style.border = '0';
+                mirror.style.boxSizing = 'content-box';
+                mirror.style.visibility = 'hidden';
+                mirror.style.pointerEvents = 'none';
+                mirror.style.font = style.font;
+                mirror.style.fontFamily = style.fontFamily;
+                mirror.style.fontSize = style.fontSize;
+                mirror.style.fontWeight = style.fontWeight;
+                mirror.style.fontStyle = style.fontStyle;
+                mirror.style.fontVariant = style.fontVariant;
+                mirror.style.letterSpacing = style.letterSpacing;
+                mirror.style.wordSpacing = style.wordSpacing;
+                mirror.style.lineHeight = style.lineHeight;
+                mirror.style.textAlign = style.textAlign;
+                mirror.style.textIndent = style.textIndent;
+                mirror.style.textTransform = style.textTransform;
+                mirror.style.direction = style.direction;
+                mirror.style.tabSize = style.tabSize;
+                mirror.style.whiteSpace = el instanceof HTMLTextAreaElement ? 'pre-wrap' : 'pre';
+                mirror.style.wordBreak = style.wordBreak;
+                mirror.style.overflowWrap = style.overflowWrap;
+                const before = document.createTextNode(value.slice(0, selectionStartUtf16));
+                const selected = document.createElement('span');
+                selected.textContent = value.slice(selectionStartUtf16, selectionEndUtf16);
+                const after = document.createTextNode(value.slice(selectionEndUtf16));
+                mirror.append(before, selected, after);
+                document.documentElement.appendChild(mirror);
+                const mirrorRect = mirror.getBoundingClientRect();
+                const clipLeft = fieldRect.left + borderLeft;
+                const clipRight = fieldRect.right - borderRight;
+                const clipTop = fieldRect.top + borderTop;
+                const clipBottom = fieldRect.bottom - borderBottom;
+                let topOffset = borderTop + paddingTop;
+                if (isInput) {
+                    const lineHeight = parseFloat(style.lineHeight) || (parseFloat(style.fontSize) * 1.2);
+                    const contentHeight = Math.max(0, el.clientHeight - paddingTop - paddingBottom);
+                    topOffset += Math.max(0, (contentHeight - lineHeight) * 0.5);
+                }
+                for (const rect of selected.getClientRects()) {
+                    const left = Math.max(clipLeft, fieldRect.left + borderLeft + paddingLeft + rect.left - mirrorRect.left - el.scrollLeft);
+                    const right = Math.min(clipRight, fieldRect.left + borderLeft + paddingLeft + rect.right - mirrorRect.left - el.scrollLeft);
+                    const top = Math.max(clipTop, fieldRect.top + topOffset + rect.top - mirrorRect.top - el.scrollTop);
+                    const bottom = Math.min(clipBottom, fieldRect.top + topOffset + rect.bottom - mirrorRect.top - el.scrollTop);
+                    if (right <= left || bottom <= top) continue;
+                    const overlay = document.createElement('div');
+                    overlay.style.position = 'fixed';
+                    overlay.style.left = left + 'px';
+                    overlay.style.top = top + 'px';
+                    overlay.style.width = (right - left) + 'px';
+                    overlay.style.height = (bottom - top) + 'px';
+                    overlay.style.background = 'rgba(42, 132, 255, 0.58)';
+                    overlay.style.borderRadius = '1px';
+                    overlay.style.pointerEvents = 'none';
+                    overlay.style.zIndex = '2147483647';
+                    document.documentElement.appendChild(overlay);
+                    pin.overlays.push(overlay);
+                }
+                mirror.remove();
+            };
             const restore = () => {
                 if (window.__triPlayerKeyboardSelectionPin !== pin || !el.isConnected) return;
                 try {
                     if (document.activeElement !== el) el.focus({ preventScroll: true });
                     el.setSelectionRange(pin.start, pin.end);
                 } catch (_) {}
+                updateVisual();
             };
-            pin.onBlur = () => { setTimeout(restore, 0); };
-            pin.onWindowBlur = () => { setTimeout(restore, 0); };
+            pin.restore = restore;
+            pin.cleanup = () => {
+                try { el.removeEventListener('blur', pin.onBlur); } catch (_) {}
+                try { el.removeEventListener('scroll', pin.onScroll); } catch (_) {}
+                try { window.removeEventListener('blur', pin.onWindowBlur); } catch (_) {}
+                try { window.removeEventListener('scroll', pin.onScroll, true); } catch (_) {}
+                try { window.removeEventListener('resize', pin.onResize); } catch (_) {}
+                try { el.removeAttribute('data-tri-player-keyboard-selection'); } catch (_) {}
+                for (const overlay of pin.overlays) overlay.remove();
+                pin.overlays = [];
+            };
+            pin.onBlur = () => { restore(); };
+            pin.onWindowBlur = () => { restore(); };
+            pin.onScroll = () => { updateVisual(); };
+            pin.onResize = () => { updateVisual(); };
             window.__triPlayerKeyboardSelectionPin = pin;
             el.addEventListener('blur', pin.onBlur);
+            el.addEventListener('scroll', pin.onScroll);
             window.addEventListener('blur', pin.onWindowBlur);
+            window.addEventListener('scroll', pin.onScroll, true);
+            window.addEventListener('resize', pin.onResize);
             restore();
         }
         return {
@@ -2267,6 +2716,64 @@ bool cdp_client_query_focused_editable(CdpFocusedEditableCallback callback)
         }) != 0;
 }
 
+bool cdp_client_restore_focused_editable_selection(void)
+{
+
+    if (!g_page_ready.load())
+    {
+
+        return false;
+    }
+
+    const std::string session = current_session_id();
+    if (session.empty())
+    {
+
+        return false;
+    }
+
+    static const char* expression = R"JS((() => {
+        const pin = window.__triPlayerKeyboardSelectionPin;
+        if (!pin || typeof pin.restore !== 'function') return false;
+        pin.restore();
+        requestAnimationFrame(() => pin.restore());
+        setTimeout(() => pin.restore(), 40);
+        return true;
+    })())JS";
+
+    return queue_command("Runtime.evaluate",
+        Json{{"expression", expression}, {"returnByValue", true}}, session) != 0;
+}
+
+bool cdp_client_release_focused_editable_selection(void)
+{
+
+    if (!g_page_ready.load())
+    {
+
+        return false;
+    }
+
+    const std::string session = current_session_id();
+    if (session.empty())
+    {
+
+        return false;
+    }
+
+    static const char* expression = R"JS((() => {
+        const pin = window.__triPlayerKeyboardSelectionPin;
+        if (!pin) return false;
+        if (typeof pin.cleanup === 'function') pin.cleanup();
+        window.__triPlayerKeyboardSelectionPin = null;
+        window.__triPlayerKeyboardTextTarget = null;
+        return true;
+    })())JS";
+
+    return queue_command("Runtime.evaluate",
+        Json{{"expression", expression}, {"returnByValue", true}}, session) != 0;
+}
+
 bool cdp_client_update_focused_editable(const std::string& text,
                                         std::uint32_t caret_utf8_bytes,
                                         bool commit)
@@ -2283,9 +2790,7 @@ bool cdp_client_update_focused_editable(const std::string& text,
         "(() => {"
         " const pin = window.__triPlayerKeyboardSelectionPin;"
         " if (pin) {"
-        "   try { pin.el.removeEventListener('blur', pin.onBlur); } catch (_) {}"
-        "   try { window.removeEventListener('blur', pin.onWindowBlur); } catch (_) {}"
-        "   try { pin.el.removeAttribute('data-tri-player-keyboard-selection'); } catch (_) {}"
+        "   try { if (typeof pin.cleanup === 'function') pin.cleanup(); } catch (_) {}"
         " }"
         " window.__triPlayerKeyboardSelectionPin = null;"
         " const el = window.__triPlayerKeyboardTextTarget;"
