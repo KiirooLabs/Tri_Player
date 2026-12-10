@@ -1191,24 +1191,19 @@ namespace
         }
     }
 
-    int mouse_button_mask(const ImGuiIO& io)
-    {
-
-        int mask = 0;
-
-        if (io.MouseDown[ImGuiMouseButton_Left]) mask |= 1;
-        if (io.MouseDown[ImGuiMouseButton_Right]) mask |= 2;
-        if (io.MouseDown[ImGuiMouseButton_Middle]) mask |= 4;
-
-        return mask;
-    }
-
     void dispatch_page_mouse(ImGuiIO& io, const ImVec2& image_min,
                             const ImVec2& image_size, bool image_hovered,
                             bool detect_vr_text_fields)
     {
 
-        if (!cdp_client_is_page_ready() || image_size.x <= 1.0f || image_size.y <= 1.0f)
+        if (!cdp_client_is_page_ready())
+        {
+
+            g_mouse_captured[0] = g_mouse_captured[1] = g_mouse_captured[2] = false;
+            return;
+        }
+
+        if (image_size.x <= 1.0f || image_size.y <= 1.0f)
         {
 
             return;
@@ -1266,21 +1261,19 @@ namespace
         }
 
         const int modifiers = current_modifiers(io);
-        int buttons = mouse_button_mask(io);
+        int buttons = 0;
 
         if (g_mouse_captured[0]) buttons |= 1;
         if (g_mouse_captured[1]) buttons |= 2;
         if (g_mouse_captured[2]) buttons |= 4;
 
         if (mouse_valid &&
-            (captured ||
-            std::fabs(mouse.x - g_last_mouse_x) >= 0.5f ||
-            std::fabs(mouse.y - g_last_mouse_y) >= 0.5f))
+            (std::fabs(mouse.x - g_last_mouse_x) >= 0.5f ||
+             std::fabs(mouse.y - g_last_mouse_y) >= 0.5f))
         {
 
             cdp_client_dispatch_mouse_event("mouseMoved", page_x, page_y,
-                                            (buttons & 1) ? "left" : "none",
-                                            buttons, 0, modifiers);
+                                            "none", buttons, 0, modifiers);
 
             g_last_mouse_x = mouse.x;
             g_last_mouse_y = mouse.y;
@@ -1301,19 +1294,31 @@ namespace
             if (mouse_valid && ImGui::IsMouseClicked(button) && image_hovered)
             {
 
-                g_page_input_focus.store(true);
-                g_mouse_captured[i] = true;
-
                 const int down_buttons = buttons | button_masks[i];
                 const int click_count = ImGui::IsMouseDoubleClicked(button) ? 2 : 1;
+                const bool queued = cdp_client_dispatch_mouse_event(
+                    "mousePressed", page_x, page_y, cdp_buttons[i], down_buttons,
+                    click_count, modifiers);
 
-                cdp_client_dispatch_mouse_event("mousePressed", page_x, page_y,
-                                                cdp_buttons[i], down_buttons,
-                                                click_count, modifiers);
-                if (detect_vr_text_fields && button == ImGuiMouseButton_Left)
+                if (queued)
                 {
 
-                    app_log("browser", "VR webpage pointer press at %.1f, %.1f", page_x, page_y);
+                    g_page_input_focus.store(true);
+                    g_mouse_captured[i] = true;
+                    buttons = down_buttons;
+                }
+                else if (detect_vr_text_fields)
+                {
+
+                    app_log("browser", "VR webpage pointer press could not be queued at %.1f, %.1f",
+                            page_x, page_y);
+                }
+
+                if (detect_vr_text_fields && button == ImGuiMouseButton_Left && queued)
+                {
+
+                    app_log("browser", "VR webpage pointer press queued at %.1f, %.1f",
+                            page_x, page_y);
                 }
             }
 
@@ -1321,15 +1326,24 @@ namespace
             {
 
                 const int up_buttons = buttons & ~button_masks[i];
-
-                cdp_client_dispatch_mouse_event("mouseReleased", page_x, page_y,
-                                                cdp_buttons[i], up_buttons,
-                                                1, modifiers);
+                const bool queued = cdp_client_dispatch_mouse_event(
+                    "mouseReleased", page_x, page_y, cdp_buttons[i], up_buttons,
+                    1, modifiers);
                 g_mouse_captured[i] = false;
+                buttons = up_buttons;
+
+                if (!queued && detect_vr_text_fields)
+                {
+
+                    app_log("browser", "VR webpage pointer release could not be queued at %.1f, %.1f",
+                            page_x, page_y);
+                }
+
                 if (button == ImGuiMouseButton_Left && detect_vr_text_fields)
                 {
 
-                    app_log("browser", "VR webpage pointer release at %.1f, %.1f", page_x, page_y);
+                    app_log("browser", "VR webpage pointer release %s at %.1f, %.1f",
+                            queued ? "queued" : "not queued", page_x, page_y);
 
                     queue_focused_editable_query();
                 }
@@ -1343,6 +1357,46 @@ namespace
                                             "none", buttons, 0, modifiers,
                                             0.0, -static_cast<double>(io.MouseWheel) * 120.0);
         }
+    }
+
+    void release_captured_page_mouse_buttons(void)
+    {
+
+        if (!cdp_client_is_page_ready())
+        {
+
+            g_mouse_captured[0] = g_mouse_captured[1] = g_mouse_captured[2] = false;
+            return;
+        }
+
+        const char* cdp_buttons[] = {"left", "right", "middle"};
+        const int button_masks[] = {1, 2, 4};
+        int buttons = 0;
+
+        for (int i = 0; i < 3; ++i)
+        {
+
+            if (g_mouse_captured[i]) buttons |= button_masks[i];
+        }
+
+        for (int i = 0; i < 3; ++i)
+        {
+
+            if (!g_mouse_captured[i])
+            {
+
+                continue;
+            }
+
+            buttons &= ~button_masks[i];
+            cdp_client_dispatch_mouse_event("mouseReleased",
+                                            g_last_page_mouse_x, g_last_page_mouse_y,
+                                            cdp_buttons[i], buttons, 1, 0);
+            g_mouse_captured[i] = false;
+        }
+
+        g_last_mouse_x = -1.0f;
+        g_last_mouse_y = -1.0f;
     }
 }
 
@@ -1398,6 +1452,7 @@ void browser_view_open_url(const std::string& url)
 void browser_view_close(void)
 {
 
+    release_captured_page_mouse_buttons();
     cdp_client_release_focused_editable_selection();
     g_browser_open.store(false);
     g_page_input_focus.store(false);
@@ -1435,6 +1490,12 @@ void browser_view_set_capture_visible(bool visible)
 {
 
     const bool previous = g_screencast_requested.exchange(visible);
+
+    if (previous && !visible)
+    {
+
+        release_captured_page_mouse_buttons();
+    }
 
     if (previous != visible)
     {
@@ -2406,7 +2467,10 @@ void browser_view_draw(ImVec2 size, BrowserRenderSurface surface)
         const ImVec2 image_size = ImGui::GetContentRegionAvail();
         ImGui::Image((ImTextureID)(intptr_t)texture, image_size,
                      ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f));
-        const bool image_hovered = ImGui::IsItemHovered();
+        const bool image_hovered = io.MousePos.x >= image_min.x &&
+                                   io.MousePos.x < image_min.x + image_size.x &&
+                                   io.MousePos.y >= image_min.y &&
+                                   io.MousePos.y < image_min.y + image_size.y;
         dispatch_page_mouse(io, image_min, image_size, image_hovered,
                             surface == BrowserRenderSurface::VR);
         if (image_hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left))

@@ -2414,7 +2414,33 @@ bool cdp_client_dispatch_mouse_event(const char* type, double x, double y,
         params["deltaY"] = delta_y;
     }
 
-    return queue_command("Input.dispatchMouseEvent", params, current_session_id()) != 0;
+    const std::string event_type(type);
+    ResponseCallback callback;
+    if (event_type == "mousePressed" || event_type == "mouseReleased")
+    {
+
+        callback = [event_type](const Json& response)
+        {
+
+            if (response.contains("error"))
+            {
+
+                const std::string message = response.value("error", Json::object())
+                    .value("message", "Unknown CDP input error");
+                app_log("cdp", "Input.dispatchMouseEvent %s rejected: %s",
+                        event_type.c_str(), message.c_str());
+            }
+            else
+            {
+
+                app_log("cdp", "Input.dispatchMouseEvent %s acknowledged by Chrome",
+                        event_type.c_str());
+            }
+        };
+    }
+
+    return queue_command("Input.dispatchMouseEvent", params, current_session_id(),
+                         std::move(callback)) != 0;
 }
 
 bool cdp_client_dispatch_key_event(const char* type, const char* key,
