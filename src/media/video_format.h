@@ -28,10 +28,12 @@
  * video_format_describe() builds a human-readable description of the selected format.
  *
  * video_format_detect(file_name_utf8, width, height, default_mono, pixel_aspect_ratio, stereo_mode)
- *   Detects explicit filename tokens first, then the stereo layout signaled by the video
- *   decoder, then conservative frame-geometry heuristics. The pixel aspect ratio from
- *   the decoder is retained for rendering. Projection is inferred only for common
- *   equirectangular frame shapes; otherwise ordinary footage defaults to Perspective.
+ *   Detects explicit filename hints and positive decoder stereo tags first. Strong
+ *   thumbnail evidence can override ambiguous decoder Mono metadata; otherwise Mono
+ *   metadata, conservative frame geometry, and the user fallback are used in order.
+ *   Thumbnail evidence can select stereo packing. Multi-frame visual consensus can
+ *   refine projection when no explicit projection filename hint or manual override exists.
+ *   The decoder pixel aspect ratio is retained for rendering.
  *
  * video_format_analysis_region(format)
  *   Returns the normalized region to inspect for analysis: the left eye in a stereo
@@ -67,6 +69,9 @@
 
 #include <filesystem>
 #include <string>
+
+struct ThumbnailVideoAnalysis;
+enum class ThumbnailProjectionHint;
 
 enum class VrProjection
 {
@@ -126,19 +131,24 @@ enum class VideoFormatSource
     FileName,
     Metadata,
     Resolution,
+    Thumbnail,
+    VisualAnalysis,
 };
 
 struct VideoFormatDetection
 {
     VideoFormat format;
     VideoFormatSource source = VideoFormatSource::Default;
+    VideoFormatSource stereo_source = VideoFormatSource::Default;
+    bool projection_explicit = false;
     std::string reason;
 };
 
 VideoFormatDetection video_format_detect(const std::string& file_name_utf8, int width, int height,
                                           bool default_mono = false,
                                           double pixel_aspect_ratio = 1.0,
-                                          const std::string& stereo_mode = {});
+                                          const std::string& stereo_mode = {},
+                                          const ThumbnailVideoAnalysis* thumbnail_analysis = nullptr);
 VideoRegion video_format_analysis_region(const VideoFormat& format);
 PixelRect video_format_analysis_rect(const VideoFormat& format, int video_w, int video_h,
                                      int target_w, int target_h);
@@ -159,6 +169,12 @@ void video_format_set_default_mono(bool enabled);
 const std::string& video_format_status(void);
 
 void video_format_on_file_opened(const std::filesystem::path& path);
+void video_format_set_thumbnail_analysis(const std::filesystem::path& path,
+                                         const ThumbnailVideoAnalysis* analysis);
+/* Applies a consensus projection hint from distinct frames to the current file. */
+void video_format_set_projection_sequence_hint(const char* file_name_utf8, VrStereo stereo,
+                                               ThumbnailProjectionHint hint,
+                                               unsigned int distinct_samples);
 void video_format_update(bool video_loaded, int width, int height,
                          double pixel_aspect_ratio = 1.0,
                          const char* stereo_mode = nullptr);

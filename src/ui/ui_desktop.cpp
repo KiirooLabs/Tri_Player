@@ -33,6 +33,7 @@
 #include "imgui.h"
 #include "media/media_player.h"
 #include "media/video_format.h"
+#include "media/thumbnail_video_analysis.h"
 #include "media/vr_session.h"
 #include "media/vr_preview.h"
 
@@ -1013,6 +1014,8 @@ namespace
         GLuint texture = 0;
         UINT width = 0;
         UINT height = 0;
+        ThumbnailVideoAnalysis analysis;
+        bool analysis_available = false;
         bool failed = false;
     };
 
@@ -1023,6 +1026,9 @@ namespace
         std::vector<BYTE> pixels;
         UINT width = 0;
         UINT height = 0;
+        ThumbnailVideoAnalysis analysis;
+        bool analysis_available = false;
+        std::string failure_reason;
     };
 
     struct ThumbWorker
@@ -1328,22 +1334,56 @@ namespace
             result.path = path;
 
             Microsoft::WRL::ComPtr<IShellItemImageFactory> factory;
-            if (SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(factory.GetAddressOf()))))
+            const HRESULT create_result = SHCreateItemFromParsingName(
+                path.c_str(), nullptr, IID_PPV_ARGS(factory.GetAddressOf()));
+            if (FAILED(create_result))
+            {
+
+                char message[96] = {};
+                std::snprintf(message, sizeof(message),
+                              "SHCreateItemFromParsingName failed (HRESULT=0x%08lX)",
+                              static_cast<unsigned long>(create_result));
+                result.failure_reason = message;
+            }
+            else
             {
 
                 HBITMAP bitmap = nullptr;
                 const SIZE requested = {256, 256};
+                const HRESULT image_result = factory->GetImage(
+                    requested, SIIGBF_BIGGERSIZEOK | SIIGBF_THUMBNAILONLY, &bitmap);
+                if (FAILED(image_result) || !bitmap)
+                {
 
-                if (SUCCEEDED(factory->GetImage(requested, SIIGBF_BIGGERSIZEOK | SIIGBF_THUMBNAILONLY, &bitmap)) && bitmap)
+                    if (FAILED(image_result))
+                    {
+
+                        char message[96] = {};
+                        std::snprintf(message, sizeof(message),
+                                      "IShellItemImageFactory::GetImage failed (HRESULT=0x%08lX)",
+                                      static_cast<unsigned long>(image_result));
+                        result.failure_reason = message;
+                    }
+                    else
+                    {
+
+                        result.failure_reason = "IShellItemImageFactory::GetImage returned no bitmap";
+                    }
+                }
+                else
                 {
 
                     BITMAP info = {};
+                    if (GetObject(bitmap, sizeof(info), &info) == 0 ||
+                        info.bmWidth <= 0 || info.bmHeight <= 0)
+                    {
 
-                    if (GetObject(bitmap, sizeof(info), &info) != 0 && info.bmWidth > 0 && info.bmHeight > 0)
+                        result.failure_reason = "GetObject returned invalid bitmap dimensions";
+                    }
+                    else
                     {
 
                         BITMAPINFO header = {};
-
                         header.bmiHeader.biSize = sizeof(header.bmiHeader);
                         header.bmiHeader.biWidth = info.bmWidth;
                         header.bmiHeader.biHeight = -info.bmHeight;
@@ -1353,9 +1393,16 @@ namespace
 
                         std::vector<BYTE> pixels(static_cast<size_t>(info.bmWidth) * info.bmHeight * 4);
                         HDC screen = GetDC(nullptr);
-                        const int lines = GetDIBits(screen, bitmap, 0, static_cast<UINT>(info.bmHeight),
-                                                    pixels.data(), &header, DIB_RGB_COLORS);
-                        ReleaseDC(nullptr, screen);
+                        const int lines = screen
+                            ? GetDIBits(screen, bitmap, 0, static_cast<UINT>(info.bmHeight),
+                                        pixels.data(), &header, DIB_RGB_COLORS)
+                            : 0;
+                        if (screen)
+                        {
+
+                            ReleaseDC(nullptr, screen);
+                        }
+
                         if (lines == info.bmHeight)
                         {
 
@@ -1369,6 +1416,18 @@ namespace
                             result.pixels = std::move(pixels);
                             result.width = static_cast<UINT>(info.bmWidth);
                             result.height = static_cast<UINT>(info.bmHeight);
+                            result.analysis = thumbnail_video_analyze_rgba(
+                                result.pixels.data(), result.width, result.height);
+                            result.analysis_available = true;
+                        }
+                        else
+                        {
+
+                            char message[96] = {};
+                            std::snprintf(message, sizeof(message),
+                                          "GetDIBits copied %d of %d bitmap rows",
+                                          lines, static_cast<int>(info.bmHeight));
+                            result.failure_reason = message;
                         }
                     }
 
@@ -1449,6 +1508,13 @@ namespace
         for (const auto& result : ready)
         {
 
+            if (result.analysis_available)
+            {
+
+                video_format_set_thumbnail_analysis(std::filesystem::path(result.path),
+                                                    &result.analysis);
+            }
+
             auto found = g_explorer_thumbs.find(result.path);
             if (found == g_explorer_thumbs.end())
             {
@@ -1460,6 +1526,15 @@ namespace
             {
 
                 found->second.failed = true;
+                if (app_log_is_enabled())
+                {
+
+                    const std::string file_name = to_utf8(
+                        std::filesystem::path(result.path).filename().wstring());
+                    app_log("thumbnail", "file=\"%s\" status=unavailable reason=\"%s\"",
+                            file_name.c_str(), result.failure_reason.empty()
+                                ? "unknown thumbnail extraction failure" : result.failure_reason.c_str());
+                }
             }
             else
             {
@@ -1467,7 +1542,65 @@ namespace
                 found->second.texture = upload_rgba_texture(result.pixels.data(), result.width, result.height);
                 found->second.width = result.width;
                 found->second.height = result.height;
+                found->second.analysis = result.analysis;
+                found->second.analysis_available = result.analysis_available;
+
+                if (app_log_is_enabled())
+                {
+
+                    const std::string file_name = to_utf8(
+                        std::filesystem::path(result.path).filename().wstring());
+                    if (result.analysis_available)
+                    {
+
+                        const ThumbnailVideoAnalysis& analysis = result.analysis;
+                        app_log("thumbnail-analysis",
+                                "file=\"%s\" size=%ux%u hint=%s valid=%d sbs_score=%.3f sbs_matches=%u/%u tb_score=%.3f tb_matches=%u/%u mean_gradient=%.2f sbs_eye_ar=%.3f tb_eye_ar=%.3f proj_mono=%s wrap=%.3f(%u/%u) seam_err=%.3f fish=%.3f(%u/%u) detail=%.2f proj_sbs=%s wrap=%.3f(%u/%u) seam_err=%.3f fish=%.3f(%u/%u) detail=%.2f proj_tb=%s wrap=%.3f(%u/%u) seam_err=%.3f fish=%.3f(%u/%u) detail=%.2f",
+                                file_name.c_str(), result.width, result.height,
+                                thumbnail_stereo_hint_name(analysis.hint), analysis.valid ? 1 : 0,
+                                analysis.side_by_side.score, analysis.side_by_side.matches,
+                                analysis.side_by_side.samples, analysis.top_bottom.score,
+                                analysis.top_bottom.matches, analysis.top_bottom.samples,
+                                analysis.mean_gradient, analysis.side_by_side_eye_aspect,
+                                analysis.top_bottom_eye_aspect,
+                                thumbnail_projection_hint_name(analysis.mono_projection.hint),
+                                analysis.mono_projection.wrap_score, analysis.mono_projection.wrap_matches,
+                                analysis.mono_projection.wrap_samples, analysis.mono_projection.wrap_gradient_ratio,
+                                analysis.mono_projection.fisheye_circle_score,
+                                analysis.mono_projection.mask_dark_samples, analysis.mono_projection.mask_samples,
+                                analysis.mono_projection.center_detail,
+                                thumbnail_projection_hint_name(analysis.side_by_side_projection.hint),
+                                analysis.side_by_side_projection.wrap_score,
+                                analysis.side_by_side_projection.wrap_matches,
+                                analysis.side_by_side_projection.wrap_samples,
+                                analysis.side_by_side_projection.wrap_gradient_ratio,
+                                analysis.side_by_side_projection.fisheye_circle_score,
+                                analysis.side_by_side_projection.mask_dark_samples,
+                                analysis.side_by_side_projection.mask_samples,
+                                analysis.side_by_side_projection.center_detail,
+                                thumbnail_projection_hint_name(analysis.top_bottom_projection.hint),
+                                analysis.top_bottom_projection.wrap_score,
+                                analysis.top_bottom_projection.wrap_matches,
+                                analysis.top_bottom_projection.wrap_samples,
+                                analysis.top_bottom_projection.wrap_gradient_ratio,
+                                analysis.top_bottom_projection.fisheye_circle_score,
+                                analysis.top_bottom_projection.mask_dark_samples,
+                                analysis.top_bottom_projection.mask_samples,
+                                analysis.top_bottom_projection.center_detail);
+                    }
+                }
             }
+        }
+    }
+
+    void apply_cached_thumbnail_analysis(const std::filesystem::path& path)
+    {
+
+        const auto thumbnail = g_explorer_thumbs.find(path.wstring());
+        if (thumbnail != g_explorer_thumbs.end() && thumbnail->second.analysis_available)
+        {
+
+            video_format_set_thumbnail_analysis(path, &thumbnail->second.analysis);
         }
     }
 
@@ -1611,8 +1744,6 @@ namespace
 
             return;
         }
-
-        collect_thumbnails();
 
         const ImGuiViewport* viewport = ImGui::GetMainViewport();
         const float window_width = std::min(ui_scale_for_current_context(980.0f),
@@ -2057,6 +2188,7 @@ namespace
 
                 script_playback_load_for_video(open_video_path);
                 video_format_on_file_opened(open_video_path);
+                apply_cached_thumbnail_analysis(open_video_path);
                 g_file_explorer_open = false;
                 ImGui::CloseCurrentPopup();
             }
@@ -2105,6 +2237,7 @@ namespace
 
                     script_playback_load_for_video(selected_path);
                     video_format_on_file_opened(selected_path);
+                    apply_cached_thumbnail_analysis(selected_path);
                     g_file_explorer_open = false;
                     ImGui::CloseCurrentPopup();
                 }
@@ -2670,16 +2803,6 @@ namespace
 
             video_format_set_auto_detect(auto_detect);
         }
-        
-        bool default_mono = video_format_default_mono();
-        
-        if (ImGui::Checkbox("Assume flat Mono (Perspective) when format is unknown", &default_mono))
-        {
-
-            video_format_set_default_mono(default_mono);
-        }
-
-        ImGui::TextDisabled("Session only; resets to Off when the app restarts.");
         
         if (!embedded_vr_panel)
         {
@@ -3981,6 +4104,7 @@ void ui_desktop_render(GLFWwindow* window)
                                      g_icons.browser_refresh);
     auto section_start = std::chrono::steady_clock::now();
     media_player_update();
+    collect_thumbnails();
     log_slow_section("media_player_update", section_start);
 
     const MediaPlayerState& player_state = media_player_get_state();
@@ -4338,8 +4462,6 @@ static void draw_vr_explorer_overlay(float width)
         refresh_explorer_drives();
         g_vr_explorer_initialized = true;
     }
-    collect_thumbnails();
-
     bool navigate = false;
     std::filesystem::path navigate_to;
     int remove_bookmark = -1;
@@ -4576,6 +4698,7 @@ static void draw_vr_explorer_overlay(float width)
 
                     script_playback_load_for_video(entry.path);
                     video_format_on_file_opened(entry.path);
+                    apply_cached_thumbnail_analysis(entry.path);
                     g_vr_panel_page = VrPanelPage::Closed;
                 }
             }

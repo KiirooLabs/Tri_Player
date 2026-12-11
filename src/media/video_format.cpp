@@ -11,6 +11,7 @@
  * - Explicit filename hints take precedence over resolution-based guesses.
  */
 #include "media/video_format.h"
+#include "media/thumbnail_video_analysis.h"
 #include "core/log.h"
 
 #include <algorithm>
@@ -332,7 +333,8 @@ PixelRect video_format_analysis_rect(const VideoFormat& format, int video_w, int
 
 VideoFormatDetection video_format_detect(const std::string& file_name_utf8, int width, int height,
                                           bool default_mono, double pixel_aspect_ratio,
-                                          const std::string& stereo_mode)
+                                          const std::string& stereo_mode,
+                                          const ThumbnailVideoAnalysis* thumbnail_analysis)
 {
 
     VideoFormatDetection result;
@@ -349,6 +351,7 @@ VideoFormatDetection video_format_detect(const std::string& file_name_utf8, int 
     bool cubemap = false;
     bool flat = false;
     bool explicit_2d = false;
+    bool selected_perspective = false;
     int fov = 0;
 
     for (const std::string& token : tokens)
@@ -402,7 +405,7 @@ VideoFormatDetection video_format_detect(const std::string& file_name_utf8, int 
 
             cubemap = true;
         }
-        else if (token == "flat" || token == "2d")
+        else if (token == "flat" || token == "2d" || token == "perspective")
         {
 
             flat = true;
@@ -423,6 +426,7 @@ VideoFormatDetection video_format_detect(const std::string& file_name_utf8, int 
     const bool any_projection = fisheye || equirectangular || cubemap || fov != 0 || flat;
     const bool any_stereo = side_by_side || top_bottom || mono;
     const bool any_filename_hint = any_projection || any_stereo;
+    result.projection_explicit = any_projection;
 
     const double frame_aspect = width > 0 && height > 0
         ? (static_cast<double>(width) * pixel_aspect) / static_cast<double>(height) : 0.0;
@@ -447,21 +451,117 @@ VideoFormatDetection video_format_detect(const std::string& file_name_utf8, int 
         }
     }
 
-    VrStereo selected_stereo = VrStereo::Mono;
-    if (side_by_side) selected_stereo = VrStereo::SideBySide;
-    else if (top_bottom) selected_stereo = VrStereo::TopBottom;
-    else if (mono || explicit_2d) selected_stereo = VrStereo::Mono;
-    else if (has_stereo_metadata) selected_stereo = metadata_stereo;
-    else if (geometry_has_layout) selected_stereo = geometry_stereo;
-    else if (!default_mono && width <= 0 && height <= 0) selected_stereo = VrStereo::SideBySide;
-
-    double eye_aspect = frame_aspect;
-    if (selected_stereo == VrStereo::SideBySide)
+    VrStereo thumbnail_stereo = VrStereo::Mono;
+    bool thumbnail_has_layout = false;
+    if (thumbnail_analysis && thumbnail_analysis->valid)
     {
 
-        if (frame_aspect >= 3.0) eye_aspect *= 0.5;
+        if (thumbnail_analysis->hint == ThumbnailStereoHint::SideBySideLike)
+        {
+            thumbnail_stereo = VrStereo::SideBySide;
+            thumbnail_has_layout = true;
+        }
+        else if (thumbnail_analysis->hint == ThumbnailStereoHint::TopBottomLike)
+        {
+            thumbnail_stereo = VrStereo::TopBottom;
+            thumbnail_has_layout = true;
+        }
     }
-    else if (selected_stereo == VrStereo::TopBottom) eye_aspect *= 2.0;
+
+    VrStereo projection_stereo = VrStereo::Mono;
+    if (side_by_side) projection_stereo = VrStereo::SideBySide;
+    else if (top_bottom) projection_stereo = VrStereo::TopBottom;
+    else if (mono || explicit_2d) projection_stereo = VrStereo::Mono;
+    else if (has_stereo_metadata) projection_stereo = metadata_stereo;
+    else if (geometry_has_layout) projection_stereo = geometry_stereo;
+    else projection_stereo = default_mono ? VrStereo::Mono : VrStereo::SideBySide;
+
+    VrStereo selected_stereo = VrStereo::Mono;
+    VideoFormatSource stereo_source = VideoFormatSource::Default;
+    bool used_stereo_default = false;
+    if (side_by_side)
+    {
+        selected_stereo = VrStereo::SideBySide;
+        stereo_source = VideoFormatSource::FileName;
+    }
+    else if (top_bottom)
+    {
+        selected_stereo = VrStereo::TopBottom;
+        stereo_source = VideoFormatSource::FileName;
+    }
+    else if (mono || explicit_2d)
+    {
+        selected_stereo = VrStereo::Mono;
+        stereo_source = VideoFormatSource::FileName;
+    }
+    else if (has_stereo_metadata && metadata_stereo != VrStereo::Mono)
+    {
+        selected_stereo = metadata_stereo;
+        stereo_source = VideoFormatSource::Metadata;
+    }
+    else if (thumbnail_has_layout)
+    {
+        selected_stereo = thumbnail_stereo;
+        stereo_source = VideoFormatSource::Thumbnail;
+    }
+    else if (has_stereo_metadata)
+    {
+        selected_stereo = metadata_stereo;
+        stereo_source = VideoFormatSource::Metadata;
+    }
+    else if (geometry_has_layout)
+    {
+        selected_stereo = geometry_stereo;
+        stereo_source = VideoFormatSource::Resolution;
+    }
+    else
+    {
+        selected_stereo = default_mono ? VrStereo::Mono : VrStereo::SideBySide;
+        stereo_source = VideoFormatSource::Default;
+        used_stereo_default = true;
+    }
+
+    if (stereo_source == VideoFormatSource::Thumbnail)
+    {
+        projection_stereo = selected_stereo;
+    }
+
+    std::string stereo_reason;
+    if (stereo_source == VideoFormatSource::Thumbnail && thumbnail_analysis)
+    {
+        char text[256] = {};
+        std::snprintf(text, sizeof(text),
+                      "Thumbnail matched %s (SBS %.3f, %u/%u; TB %.3f, %u/%u)",
+                      video_format_stereo_name(selected_stereo),
+                      thumbnail_analysis->side_by_side.score,
+                      thumbnail_analysis->side_by_side.matches,
+                      thumbnail_analysis->side_by_side.samples,
+                      thumbnail_analysis->top_bottom.score,
+                      thumbnail_analysis->top_bottom.matches,
+                      thumbnail_analysis->top_bottom.samples);
+        stereo_reason = text;
+        if (selected_stereo == VrStereo::TopBottom)
+        {
+            stereo_reason += "; projection aspect calculated per Top / bottom eye";
+        }
+        else if (selected_stereo == VrStereo::SideBySide)
+        {
+            stereo_reason += "; projection aspect calculated per Side-by-side eye";
+        }
+    }
+
+    double eye_aspect = frame_aspect;
+    if (projection_stereo == VrStereo::SideBySide)
+    {
+
+        if (frame_aspect >= 3.0 ||
+            (stereo_source != VideoFormatSource::Default &&
+             aspect_near(frame_aspect, 2.0, 0.16)))
+        {
+            eye_aspect *= 0.5;
+        }
+    }
+    else if (projection_stereo == VrStereo::TopBottom) eye_aspect *= 2.0;
 
     int inferred_fov = 0;
     const VrProjection geometry_projection =
@@ -485,6 +585,7 @@ VideoFormatDetection video_format_detect(const std::string& file_name_utf8, int 
         else if (flat)
         {
             result.format.projection = VrProjection::Perspective;
+            selected_perspective = true;
         }
         else
         {
@@ -494,27 +595,33 @@ VideoFormatDetection video_format_detect(const std::string& file_name_utf8, int 
         }
 
         result.format.stereo = selected_stereo;
-        result.format.fov_degrees = fov != 0 ? fov : inferred_fov;
+        result.format.fov_degrees = selected_perspective ? 0 : (fov != 0 ? fov : inferred_fov);
         result.source = VideoFormatSource::FileName;
+        result.stereo_source = stereo_source;
         char frame_details[112] = {};
         std::snprintf(frame_details, sizeof(frame_details),
                       " (frame %dx%d, PAR %.3f, eye AR %.3f:1)",
                       width, height, pixel_aspect, eye_aspect);
         result.reason = "From file name: " + video_format_describe(result.format) + frame_details;
-        if (has_stereo_metadata && !any_stereo)
+        if (!stereo_reason.empty())
+        {
+            result.reason += "; " + stereo_reason;
+        }
+        else if (has_stereo_metadata && !any_stereo)
         {
             result.reason += "; stereo layout confirmed by video metadata";
         }
         return result;
     }
 
-    if (has_stereo_metadata)
+    if (has_stereo_metadata && stereo_source != VideoFormatSource::Thumbnail)
     {
 
         result.format.stereo = metadata_stereo;
         result.format.projection = geometry_projection;
         result.format.fov_degrees = inferred_fov;
         result.source = VideoFormatSource::Metadata;
+        result.stereo_source = stereo_source;
         result.reason = "From video stereo metadata (" + stereo_mode + "): " +
                         video_format_describe(result.format);
         return result;
@@ -524,21 +631,74 @@ VideoFormatDetection video_format_detect(const std::string& file_name_utf8, int 
     {
 
         result.format.stereo = selected_stereo;
-        result.format.projection = geometry_projection;
-        result.format.fov_degrees = inferred_fov;
-        result.source = VideoFormatSource::Resolution;
+        result.format.projection = used_stereo_default && default_mono
+            ? VrProjection::Perspective : geometry_projection;
+        result.format.fov_degrees = used_stereo_default && default_mono ? 0 : inferred_fov;
+        result.stereo_source = stereo_source;
+        result.source = stereo_source == VideoFormatSource::Thumbnail
+            ? VideoFormatSource::Thumbnail
+            : (has_stereo_metadata ? VideoFormatSource::Metadata : VideoFormatSource::Resolution);
 
-        char text[224];
-        std::snprintf(text, sizeof(text),
-                      "Detected from frame data (%dx%d, %.3f:1, pixel aspect %.3f): %s",
-                      width, height, frame_aspect, pixel_aspect,
-                      video_format_describe(result.format).c_str());
+        char text[320];
+        if (stereo_source == VideoFormatSource::Thumbnail)
+        {
+
+            std::snprintf(text, sizeof(text),
+                          "Stereo layout selected from thumbnail analysis; existing projection rules for frame %dx%d (%.3f:1, pixel aspect %.3f) produced: %s",
+                          width, height, frame_aspect, pixel_aspect,
+                          video_format_describe(result.format).c_str());
+        }
+        else if (used_stereo_default)
+        {
+
+            std::snprintf(text, sizeof(text),
+                          "Ambiguous stereo layout (%dx%d, %.3f:1, pixel aspect %.3f); using %s: %s",
+                          width, height, frame_aspect, pixel_aspect,
+                          default_mono ? "Mono + Perspective preference" : "Side-by-Side default",
+                          video_format_describe(result.format).c_str());
+        }
+        else if (has_stereo_metadata)
+        {
+
+            std::snprintf(text, sizeof(text),
+                          "Using decoder stereo metadata (%s) with frame %dx%d (%.3f:1, pixel aspect %.3f): %s",
+                          stereo_mode.c_str(), width, height, frame_aspect, pixel_aspect,
+                          video_format_describe(result.format).c_str());
+        }
+        else
+        {
+
+            std::snprintf(text, sizeof(text),
+                          "Detected from frame geometry (%dx%d, %.3f:1, pixel aspect %.3f): %s",
+                          width, height, frame_aspect, pixel_aspect,
+                          video_format_describe(result.format).c_str());
+        }
         result.reason = text;
+        if (!stereo_reason.empty())
+        {
+            result.reason += "; " + stereo_reason;
+        }
+        else if (has_stereo_metadata)
+        {
+            result.reason += "; stereo layout retained from decoder metadata";
+        }
         return result;
     }
 
-    result.source = VideoFormatSource::Default;
-    if (default_mono)
+    result.stereo_source = stereo_source;
+    result.source = thumbnail_has_layout ? VideoFormatSource::Thumbnail : VideoFormatSource::Default;
+    if (thumbnail_has_layout)
+    {
+        result.format.projection = default_mono ? VrProjection::Perspective : VrProjection::Equirectangular;
+        result.format.stereo = selected_stereo;
+        result.reason = std::string("Thumbnail selected ") + video_format_stereo_name(selected_stereo) +
+                        "; frame dimensions are not available, so projection uses the existing fallback";
+        if (!stereo_reason.empty())
+        {
+            result.reason += "; " + stereo_reason;
+        }
+    }
+    else if (default_mono)
     {
         result.format.projection = VrProjection::Perspective;
         result.format.stereo = VrStereo::Mono;
@@ -562,6 +722,13 @@ namespace
     bool g_default_mono = false;
     std::string g_status = "VR mode off: desktop video";
     std::string g_file_name;
+    std::filesystem::path g_file_path;
+    ThumbnailVideoAnalysis g_thumbnail_analysis;
+    bool g_has_thumbnail_analysis = false;
+    bool g_has_projection_sequence_hint = false;
+    VrStereo g_projection_sequence_stereo = VrStereo::Mono;
+    ThumbnailProjectionHint g_projection_sequence_hint = ThumbnailProjectionHint::InsufficientDetail;
+    unsigned int g_projection_sequence_samples = 0;
     int g_width = 0;
     int g_height = 0;
     double g_pixel_aspect_ratio = 1.0;
@@ -581,11 +748,107 @@ namespace
         }
     }
 
+    const char* detection_source_name(VideoFormatSource source)
+    {
+
+        switch (source)
+        {
+
+            case VideoFormatSource::Default: return "default";
+            case VideoFormatSource::FileName: return "file-name";
+            case VideoFormatSource::Metadata: return "decoder-metadata";
+            case VideoFormatSource::Resolution: return "frame-geometry";
+            case VideoFormatSource::Thumbnail: return "thumbnail-analysis";
+            case VideoFormatSource::VisualAnalysis: return "multi-frame-visual-analysis";
+        }
+
+        return "unknown";
+    }
+
+
+    void apply_projection_sequence_hint(VideoFormatDetection* detection)
+    {
+
+        if (!detection || !g_has_projection_sequence_hint || detection->projection_explicit ||
+            detection->format.stereo != g_projection_sequence_stereo ||
+            g_projection_sequence_samples < 5)
+        {
+
+            return;
+        }
+
+        const char* classification = nullptr;
+        switch (g_projection_sequence_hint)
+        {
+
+            case ThumbnailProjectionHint::Equirectangular360Like:
+                detection->format.projection = VrProjection::Equirectangular;
+                detection->format.fov_degrees = 360;
+                classification = "Equirectangular 360 degrees";
+                break;
+            case ThumbnailProjectionHint::FisheyeLike:
+                detection->format.projection = VrProjection::Fisheye;
+                detection->format.fov_degrees = 0;
+                classification = "Fisheye";
+                break;
+            case ThumbnailProjectionHint::No360WrapEvidence:
+                if (detection->format.projection == VrProjection::Equirectangular &&
+                    detection->format.fov_degrees == 360)
+                {
+
+                    detection->format.projection = VrProjection::Perspective;
+                    detection->format.fov_degrees = 0;
+                    classification = "Perspective (no 360-degree wrap evidence)";
+                }
+                break;
+            case ThumbnailProjectionHint::InsufficientDetail:
+            case ThumbnailProjectionHint::Ambiguous:
+                break;
+        }
+
+        if (!classification)
+        {
+
+            return;
+        }
+
+        detection->source = VideoFormatSource::VisualAnalysis;
+        char detail[192] = {};
+        std::snprintf(detail, sizeof(detail),
+                      "Multi-frame visual analysis selected %s from %u distinct frames using %s layout",
+                      classification, g_projection_sequence_samples,
+                      video_format_stereo_name(g_projection_sequence_stereo));
+        if (!detection->reason.empty())
+        {
+
+            detection->reason += "; ";
+        }
+        detection->reason += detail;
+    }
+
     void run_detection(const char* why)
     {
 
-        const VideoFormatDetection detection = video_format_detect(
-            g_file_name, g_width, g_height, g_default_mono, g_pixel_aspect_ratio, g_stereo_mode);
+        VideoFormatDetection detection = video_format_detect(
+            g_file_name, g_width, g_height, g_default_mono, g_pixel_aspect_ratio, g_stereo_mode,
+            g_has_thumbnail_analysis ? &g_thumbnail_analysis : nullptr);
+        apply_projection_sequence_hint(&detection);
+        const std::string description = video_format_describe(detection.format);
+        const char* thumbnail_hint = g_has_thumbnail_analysis
+            ? thumbnail_stereo_hint_name(g_thumbnail_analysis.hint) : "unavailable";
+        app_log("video-format-detect",
+                "trigger=%s file=\"%s\" frame=%dx%d par=%.3f stereo_in=\"%s\" source=%s stereo_source=%s thumb_hint=%s sbs=%.3f(%u/%u) tb=%.3f(%u/%u) result=\"%s\" reason=\"%s\"",
+                why ? why : "unknown", g_file_name.c_str(), g_width, g_height,
+                g_pixel_aspect_ratio, g_stereo_mode.empty() ? "(empty)" : g_stereo_mode.c_str(),
+                detection_source_name(detection.source), detection_source_name(detection.stereo_source),
+                thumbnail_hint,
+                g_has_thumbnail_analysis ? g_thumbnail_analysis.side_by_side.score : 0.0f,
+                g_has_thumbnail_analysis ? g_thumbnail_analysis.side_by_side.matches : 0,
+                g_has_thumbnail_analysis ? g_thumbnail_analysis.side_by_side.samples : 0,
+                g_has_thumbnail_analysis ? g_thumbnail_analysis.top_bottom.score : 0.0f,
+                g_has_thumbnail_analysis ? g_thumbnail_analysis.top_bottom.matches : 0,
+                g_has_thumbnail_analysis ? g_thumbnail_analysis.top_bottom.samples : 0,
+                description.c_str(), detection.reason.c_str());
         apply(detection.format, detection.reason, why);
     }
 
@@ -704,6 +967,13 @@ void video_format_on_file_opened(const std::filesystem::path& path)
     const std::u8string name = path.filename().u8string();
 
     g_file_name.assign(reinterpret_cast<const char*>(name.data()), name.size());
+    g_file_path = path.lexically_normal();
+    g_thumbnail_analysis = ThumbnailVideoAnalysis();
+    g_has_thumbnail_analysis = false;
+    g_has_projection_sequence_hint = false;
+    g_projection_sequence_stereo = VrStereo::Mono;
+    g_projection_sequence_hint = ThumbnailProjectionHint::InsufficientDetail;
+    g_projection_sequence_samples = 0;
     g_width = 0;
     g_height = 0;
     g_pixel_aspect_ratio = 1.0;
@@ -724,6 +994,117 @@ void video_format_on_file_opened(const std::filesystem::path& path)
     {
 
         g_status = "Auto-detect is off: keeping the current settings";
+    }
+}
+
+void video_format_set_thumbnail_analysis(const std::filesystem::path& path,
+                                         const ThumbnailVideoAnalysis* analysis)
+{
+
+    if (!analysis || path.lexically_normal() != g_file_path)
+    {
+
+        return;
+    }
+
+    g_thumbnail_analysis = *analysis;
+    g_has_thumbnail_analysis = true;
+    app_log("video-format-evidence",
+            "file=\"%s\" thumbnail_hint=%s sbs=%.3f(%u/%u) tb=%.3f(%u/%u) valid=%d proj_mono=%s wrap=%.3f(%u/%u) seam_err=%.3f fish=%.3f(%u/%u) detail=%.2f proj_sbs=%s wrap=%.3f(%u/%u) seam_err=%.3f fish=%.3f(%u/%u) detail=%.2f proj_tb=%s wrap=%.3f(%u/%u) seam_err=%.3f fish=%.3f(%u/%u) detail=%.2f",
+            g_file_name.c_str(), thumbnail_stereo_hint_name(analysis->hint),
+            analysis->side_by_side.score, analysis->side_by_side.matches,
+            analysis->side_by_side.samples, analysis->top_bottom.score,
+            analysis->top_bottom.matches, analysis->top_bottom.samples,
+            analysis->valid ? 1 : 0,
+            thumbnail_projection_hint_name(analysis->mono_projection.hint),
+            analysis->mono_projection.wrap_score, analysis->mono_projection.wrap_matches,
+            analysis->mono_projection.wrap_samples, analysis->mono_projection.wrap_gradient_ratio,
+            analysis->mono_projection.fisheye_circle_score,
+            analysis->mono_projection.mask_dark_samples, analysis->mono_projection.mask_samples,
+            analysis->mono_projection.center_detail,
+            thumbnail_projection_hint_name(analysis->side_by_side_projection.hint),
+            analysis->side_by_side_projection.wrap_score,
+            analysis->side_by_side_projection.wrap_matches,
+            analysis->side_by_side_projection.wrap_samples,
+            analysis->side_by_side_projection.wrap_gradient_ratio,
+            analysis->side_by_side_projection.fisheye_circle_score,
+            analysis->side_by_side_projection.mask_dark_samples,
+            analysis->side_by_side_projection.mask_samples,
+            analysis->side_by_side_projection.center_detail,
+            thumbnail_projection_hint_name(analysis->top_bottom_projection.hint),
+            analysis->top_bottom_projection.wrap_score,
+            analysis->top_bottom_projection.wrap_matches,
+            analysis->top_bottom_projection.wrap_samples,
+            analysis->top_bottom_projection.wrap_gradient_ratio,
+            analysis->top_bottom_projection.fisheye_circle_score,
+            analysis->top_bottom_projection.mask_dark_samples,
+            analysis->top_bottom_projection.mask_samples,
+            analysis->top_bottom_projection.center_detail);
+
+    if (g_vr_mode && g_auto_detect && !g_file_name.empty() && !g_touched)
+    {
+
+        run_detection("thumbnail analysis");
+    }
+}
+
+
+void video_format_set_projection_sequence_hint(const char* file_name_utf8, VrStereo stereo,
+                                               ThumbnailProjectionHint hint,
+                                               unsigned int distinct_samples)
+{
+
+    if (!file_name_utf8 || g_file_name != file_name_utf8 || !g_vr_mode || !g_auto_detect ||
+        g_touched || distinct_samples < 5 || g_format.stereo != stereo)
+    {
+
+        return;
+    }
+
+    bool changed = false;
+    if (g_has_projection_sequence_hint && g_projection_sequence_stereo != stereo)
+    {
+
+        g_has_projection_sequence_hint = false;
+        g_projection_sequence_hint = ThumbnailProjectionHint::InsufficientDetail;
+        g_projection_sequence_samples = 0;
+        changed = true;
+    }
+
+    const bool actionable = hint == ThumbnailProjectionHint::Equirectangular360Like ||
+        hint == ThumbnailProjectionHint::FisheyeLike ||
+        hint == ThumbnailProjectionHint::No360WrapEvidence;
+    if (!actionable)
+    {
+
+        if (g_has_projection_sequence_hint && g_projection_sequence_stereo == stereo)
+        {
+
+            g_has_projection_sequence_hint = false;
+            g_projection_sequence_hint = ThumbnailProjectionHint::InsufficientDetail;
+            g_projection_sequence_samples = 0;
+            changed = true;
+        }
+        if (changed)
+        {
+
+            run_detection("multi-frame projection analysis became ambiguous");
+        }
+        return;
+    }
+
+    changed = changed || !g_has_projection_sequence_hint ||
+        g_projection_sequence_stereo != stereo || g_projection_sequence_hint != hint ||
+        g_projection_sequence_samples != distinct_samples;
+    g_has_projection_sequence_hint = true;
+    g_projection_sequence_stereo = stereo;
+    g_projection_sequence_hint = hint;
+    g_projection_sequence_samples = distinct_samples;
+
+    if (changed)
+    {
+
+        run_detection("multi-frame projection analysis");
     }
 }
 

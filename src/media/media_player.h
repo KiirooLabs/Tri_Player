@@ -157,6 +157,7 @@ bool media_player_vr_preview_enabled(void);
 void media_player_set_vr_preview_suppressed(bool suppressed);
 void media_player_set_vr_preview_view(float yaw_degrees, float pitch_degrees, float camera_fov_degrees);
 bool media_player_get_analysis_frame(unsigned char* rgba, int width, int height);
+bool media_player_get_projection_frame(unsigned char* rgba, int width, int height);
 bool media_player_analysis_readback_is_async(void);
 bool media_player_queue_analysis_readback(int width, int height, const MediaAnalysisFrameTag& tag);
 bool media_player_take_analysis_frame(unsigned char* rgba, size_t capacity, MediaAnalysisFrameTag* tag_out);

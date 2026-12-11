@@ -123,6 +123,7 @@ add_executable(Tri_Player
     src/app/script_playback.cpp
     src/media/media_player.cpp
     src/media/video_format.cpp
+    src/media/thumbnail_video_analysis.cpp
     src/media/vr_preview.cpp
     src/media/vr_session.cpp
     src/ui/ui_desktop.cpp

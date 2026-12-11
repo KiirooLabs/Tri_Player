@@ -11,12 +11,14 @@
  * - The libmpv implementation is enabled through the CMake build option.
  */
 #include "media/media_player.h"
+#include "media/thumbnail_video_analysis.h"
 #include "media/video_format.h"
 #include "media/vr_preview.h"
 #include "media/vr_session.h"
 #include "core/log.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -27,6 +29,7 @@
 #include <mutex>
 #include <limits>
 #include <utility>
+#include <vector>
 
 #ifdef TRI_PLAYER_HAS_LIBMPV
 
@@ -163,6 +166,10 @@ namespace
     GLuint g_video_texture = 0;
     GLuint g_analysis_framebuffer = 0;
     GLuint g_analysis_texture = 0;
+    GLuint g_projection_framebuffer = 0;
+    GLuint g_projection_texture = 0;
+    int g_projection_target_width = 0;
+    int g_projection_target_height = 0;
     int g_texture_width = 0;
     int g_texture_height = 0;
     std::chrono::steady_clock::time_point g_last_telemetry_log = {};
@@ -241,6 +248,46 @@ namespace
     bool g_async_readback_failed = false;
 
     std::chrono::steady_clock::time_point g_async_stats_start = {};
+
+    constexpr int kProjectionFrameMaxDimension = 256;
+    constexpr unsigned int kProjectionFrameMaxDistinctSamples = 5;
+    constexpr unsigned int kProjectionFrameMaxAttempts = 80;
+    constexpr double kProjectionFrameSampleIntervalSeconds = 1.5;
+    constexpr double kProjectionFrameSeekResetSeconds = 4.5;
+
+    struct ProjectionHintTotals
+    {
+
+        unsigned int valid_frames = 0;
+        unsigned int equirectangular_360_frames = 0;
+        unsigned int fisheye_frames = 0;
+        unsigned int no_360_wrap_frames = 0;
+        unsigned int ambiguous_frames = 0;
+        unsigned int insufficient_frames = 0;
+        double wrap_score_sum = 0.0;
+        double seam_error_sum = 0.0;
+        double fisheye_score_sum = 0.0;
+    };
+
+    struct ProjectionFrameSequenceState
+    {
+
+        ThumbnailVideoFrameFingerprint previous_fingerprint;
+        ProjectionHintTotals mono;
+        ProjectionHintTotals side_by_side;
+        ProjectionHintTotals top_bottom;
+        double last_capture_position = -1.0;
+        double last_observed_position = -1.0;
+        double last_difference = 0.0;
+        float last_changed_fraction = 0.0f;
+        unsigned int attempts = 0;
+        unsigned int distinct_samples = 0;
+        unsigned int similar_samples = 0;
+        unsigned int low_content_samples = 0;
+        bool has_previous_fingerprint = false;
+    };
+
+    ProjectionFrameSequenceState g_projection_sequence;
 
     unsigned long long g_async_queued = 0;
     unsigned long long g_async_harvested = 0;
@@ -543,6 +590,486 @@ namespace
         g_analysis_target_height = height;
 
         return true;
+    }
+
+    bool ensure_projection_target(int width, int height)
+    {
+
+        if (!g_gl.gen_framebuffers || !g_gl.bind_framebuffer ||
+            !g_gl.framebuffer_texture_2d || !g_gl.check_framebuffer_status ||
+            !g_gl.delete_framebuffers)
+        {
+
+            return false;
+        }
+
+        if (g_projection_framebuffer && g_projection_texture &&
+            g_projection_target_width == width && g_projection_target_height == height)
+        {
+
+            return true;
+        }
+
+        if (g_projection_framebuffer && g_gl.delete_framebuffers)
+        {
+
+            g_gl.delete_framebuffers(1, &g_projection_framebuffer);
+            g_projection_framebuffer = 0;
+        }
+        if (g_projection_texture)
+        {
+
+            glDeleteTextures(1, &g_projection_texture);
+            g_projection_texture = 0;
+        }
+
+        g_projection_target_width = 0;
+        g_projection_target_height = 0;
+        GLint previous_texture = 0;
+        GLint previous_read = 0;
+        GLint previous_draw = 0;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous_texture);
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous_read);
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previous_draw);
+        glGenTextures(1, &g_projection_texture);
+        if (!g_projection_texture)
+        {
+
+            return false;
+        }
+        glBindTexture(GL_TEXTURE_2D, g_projection_texture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0,
+                     GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous_texture));
+
+        g_gl.gen_framebuffers(1, &g_projection_framebuffer);
+        if (!g_projection_framebuffer)
+        {
+
+            glDeleteTextures(1, &g_projection_texture);
+            g_projection_texture = 0;
+            return false;
+        }
+        g_gl.bind_framebuffer(GL_FRAMEBUFFER, g_projection_framebuffer);
+        g_gl.framebuffer_texture_2d(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                    GL_TEXTURE_2D, g_projection_texture, 0);
+        const GLenum status = g_gl.check_framebuffer_status(GL_FRAMEBUFFER);
+        g_gl.bind_framebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(previous_read));
+        g_gl.bind_framebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(previous_draw));
+        if (status != GL_FRAMEBUFFER_COMPLETE)
+        {
+
+            glDeleteTextures(1, &g_projection_texture);
+            g_gl.delete_framebuffers(1, &g_projection_framebuffer);
+            g_projection_texture = 0;
+            g_projection_framebuffer = 0;
+            return false;
+        }
+
+        g_projection_target_width = width;
+        g_projection_target_height = height;
+        return true;
+    }
+
+    void destroy_projection_target(void)
+    {
+
+        if (g_projection_framebuffer && g_gl.delete_framebuffers)
+        {
+
+            g_gl.delete_framebuffers(1, &g_projection_framebuffer);
+            g_projection_framebuffer = 0;
+        }
+        if (g_projection_texture)
+        {
+
+            glDeleteTextures(1, &g_projection_texture);
+            g_projection_texture = 0;
+        }
+        g_projection_target_width = 0;
+        g_projection_target_height = 0;
+    }
+
+    void reset_projection_frame_sequence(void)
+    {
+
+        g_projection_sequence = {};
+    }
+
+    void accumulate_projection_hint(ProjectionHintTotals& totals,
+                                    const ThumbnailProjectionEvidence& evidence)
+    {
+
+        if (!evidence.valid)
+        {
+
+            return;
+        }
+
+        ++totals.valid_frames;
+        totals.wrap_score_sum += evidence.wrap_score;
+        totals.seam_error_sum += evidence.wrap_gradient_ratio;
+        totals.fisheye_score_sum += evidence.fisheye_circle_score;
+        switch (evidence.hint)
+        {
+
+            case ThumbnailProjectionHint::Equirectangular360Like:
+                ++totals.equirectangular_360_frames;
+                break;
+            case ThumbnailProjectionHint::FisheyeLike:
+                ++totals.fisheye_frames;
+                break;
+            case ThumbnailProjectionHint::No360WrapEvidence:
+                ++totals.no_360_wrap_frames;
+                break;
+            case ThumbnailProjectionHint::Ambiguous:
+                ++totals.ambiguous_frames;
+                break;
+            case ThumbnailProjectionHint::InsufficientDetail:
+                ++totals.insufficient_frames;
+                break;
+        }
+    }
+
+
+    ThumbnailProjectionHint projection_sequence_result(const ProjectionHintTotals& totals,
+                                                        unsigned int distinct_samples)
+    {
+
+        if (distinct_samples < 5 || totals.valid_frames < 5)
+        {
+
+            return ThumbnailProjectionHint::InsufficientDetail;
+        }
+
+        const unsigned int majority = totals.valid_frames / 2 + 1;
+        if (totals.equirectangular_360_frames >= majority)
+        {
+
+            return ThumbnailProjectionHint::Equirectangular360Like;
+        }
+        if (totals.fisheye_frames >= majority)
+        {
+
+            return ThumbnailProjectionHint::FisheyeLike;
+        }
+        if (totals.no_360_wrap_frames >= majority)
+        {
+
+            return ThumbnailProjectionHint::No360WrapEvidence;
+        }
+
+        return ThumbnailProjectionHint::Ambiguous;
+    }
+
+    const char* projection_sequence_hint(const ProjectionHintTotals& totals,
+                                         unsigned int distinct_samples)
+    {
+
+        switch (projection_sequence_result(totals, distinct_samples))
+        {
+
+            case ThumbnailProjectionHint::Equirectangular360Like: return "consistent-360-like";
+            case ThumbnailProjectionHint::FisheyeLike: return "consistent-fisheye-like";
+            case ThumbnailProjectionHint::No360WrapEvidence: return "consistent-no-360-wrap-evidence";
+            case ThumbnailProjectionHint::Ambiguous: return "mixed-or-ambiguous";
+            case ThumbnailProjectionHint::InsufficientDetail: return "collecting";
+        }
+
+        return "mixed-or-ambiguous";
+    }
+
+    void log_projection_hint_totals(const char* name, const ProjectionHintTotals& totals,
+                                    unsigned int distinct_samples)
+    {
+
+        const double denominator = totals.valid_frames > 0 ? totals.valid_frames : 1.0;
+        app_log("projection-sequence-evidence",
+                "%s valid=%u votes360=%u votes_fisheye=%u votes_no360=%u ambiguous=%u insufficient=%u avg_wrap=%.3f avg_seam_err=%.3f avg_fish=%.3f sequence_hint=%s",
+                name, totals.valid_frames, totals.equirectangular_360_frames,
+                totals.fisheye_frames, totals.no_360_wrap_frames, totals.ambiguous_frames,
+                totals.insufficient_frames, totals.wrap_score_sum / denominator,
+                totals.seam_error_sum / denominator, totals.fisheye_score_sum / denominator,
+                projection_sequence_hint(totals, distinct_samples));
+    }
+
+    void log_projection_sequence_summary(void)
+    {
+
+        const VideoFormat format = video_format_get();
+        const ProjectionHintTotals* selected = &g_projection_sequence.mono;
+        if (format.stereo == VrStereo::SideBySide)
+        {
+
+            selected = &g_projection_sequence.side_by_side;
+        }
+        else if (format.stereo == VrStereo::TopBottom)
+        {
+
+            selected = &g_projection_sequence.top_bottom;
+        }
+
+        const char* status = "collecting";
+        if (g_projection_sequence.distinct_samples >= kProjectionFrameMaxDistinctSamples)
+        {
+
+            status = "sampling-complete";
+        }
+        else if (g_projection_sequence.attempts >= kProjectionFrameMaxAttempts)
+        {
+
+            status = "sampling-incomplete";
+        }
+        app_log("projection-sequence",
+                "file=\"%s\" status=%s attempts=%u distinct=%u similar=%u low_content=%u active_stereo=\"%s\" active_hint=%s last_diff=%.2f changed=%.3f",
+                g_state.file_name, status,
+                g_projection_sequence.attempts, g_projection_sequence.distinct_samples,
+                g_projection_sequence.similar_samples, g_projection_sequence.low_content_samples,
+                video_format_stereo_name(format.stereo),
+                projection_sequence_hint(*selected, g_projection_sequence.distinct_samples),
+                g_projection_sequence.last_difference, g_projection_sequence.last_changed_fraction);
+        const ThumbnailProjectionHint selected_hint =
+            projection_sequence_result(*selected, g_projection_sequence.distinct_samples);
+        if (g_projection_sequence.distinct_samples >= 5)
+        {
+
+            video_format_set_projection_sequence_hint(g_state.file_name, format.stereo,
+                                                       selected_hint,
+                                                       g_projection_sequence.distinct_samples);
+        }
+        log_projection_hint_totals("mono", g_projection_sequence.mono,
+                                   g_projection_sequence.distinct_samples);
+        log_projection_hint_totals("sbs", g_projection_sequence.side_by_side,
+                                   g_projection_sequence.distinct_samples);
+        log_projection_hint_totals("top-bottom", g_projection_sequence.top_bottom,
+                                   g_projection_sequence.distinct_samples);
+    }
+
+    void sample_projection_frame_if_due(void)
+    {
+
+        if (!g_state.loaded || !g_framebuffer || g_texture_width <= 0 || g_texture_height <= 0 ||
+            g_state.video_width <= 0 || g_state.video_height <= 0)
+        {
+
+            return;
+        }
+
+        if (g_projection_sequence.last_observed_position >= 0.0)
+        {
+
+            const double position_delta = g_state.position_seconds -
+                                          g_projection_sequence.last_observed_position;
+            if (position_delta < -0.5 || position_delta > kProjectionFrameSeekResetSeconds)
+            {
+
+                const char* direction = position_delta < 0.0 ? "backward" : "forward";
+                app_log("projection-sequence",
+                        "file=\"%s\" reset=%s-seek from=%.2f to=%.2f delta=%.2f",
+                        g_state.file_name, direction, g_projection_sequence.last_observed_position,
+                        g_state.position_seconds, position_delta);
+                reset_projection_frame_sequence();
+            }
+        }
+        g_projection_sequence.last_observed_position = g_state.position_seconds;
+
+        if (g_projection_sequence.distinct_samples >= kProjectionFrameMaxDistinctSamples ||
+            g_projection_sequence.attempts >= kProjectionFrameMaxAttempts)
+        {
+
+            return;
+        }
+
+        if (g_projection_sequence.last_capture_position >= 0.0)
+        {
+
+            if (g_state.paused ||
+                g_state.position_seconds - g_projection_sequence.last_capture_position <
+                    kProjectionFrameSampleIntervalSeconds)
+            {
+
+                return;
+            }
+        }
+
+        double source_aspect = g_state.video_display_aspect;
+        if (!(source_aspect > 0.0) && g_state.video_display_width > 0 &&
+            g_state.video_display_height > 0)
+        {
+
+            source_aspect = static_cast<double>(g_state.video_display_width) /
+                            g_state.video_display_height;
+        }
+        if (!(source_aspect > 0.0) && g_state.video_width > 0 && g_state.video_height > 0)
+        {
+
+            source_aspect = static_cast<double>(g_state.video_width) *
+                            std::max(0.01, g_state.video_pixel_aspect) / g_state.video_height;
+        }
+        if (!(source_aspect > 0.0) || !std::isfinite(source_aspect))
+        {
+
+            source_aspect = static_cast<double>(g_texture_width) / g_texture_height;
+        }
+
+        const int source_width = g_state.video_width > 0 ? g_state.video_width : g_texture_width;
+        const int source_height = g_state.video_height > 0 ? g_state.video_height : g_texture_height;
+        int sample_width = kProjectionFrameMaxDimension;
+        int sample_height = static_cast<int>(std::lround(kProjectionFrameMaxDimension / source_aspect));
+        if (source_aspect < 1.0)
+        {
+
+            sample_width = static_cast<int>(std::lround(kProjectionFrameMaxDimension * source_aspect));
+            sample_height = kProjectionFrameMaxDimension;
+        }
+        if (sample_width < 40 || sample_height < 40)
+        {
+
+            g_projection_sequence.last_capture_position = g_state.position_seconds;
+            ++g_projection_sequence.attempts;
+            app_log("projection-frame",
+                    "file=\"%s\" time=%.2f status=unavailable reason=aspect-preserving-sample-too-small source=%dx%d sample=%dx%d",
+                    g_state.file_name, g_state.position_seconds, source_width, source_height,
+                    sample_width, sample_height);
+            return;
+        }
+
+        g_projection_sequence.last_capture_position = g_state.position_seconds;
+        ++g_projection_sequence.attempts;
+        std::vector<unsigned char> rgba(static_cast<std::size_t>(sample_width) *
+                                        sample_height * 4);
+        if (!media_player_get_projection_frame(rgba.data(), sample_width, sample_height))
+        {
+
+            app_log("projection-frame",
+                    "file=\"%s\" time=%.2f status=unavailable reason=full-frame-readback-failed",
+                    g_state.file_name, g_state.position_seconds);
+            return;
+        }
+
+        ThumbnailVideoFrameFingerprint fingerprint;
+        if (!thumbnail_video_make_frame_fingerprint(rgba.data(), sample_width, sample_height,
+                                                     &fingerprint))
+        {
+
+            app_log("projection-frame",
+                    "file=\"%s\" time=%.2f status=unavailable reason=fingerprint-failed sample=%dx%d",
+                    g_state.file_name, g_state.position_seconds, sample_width, sample_height);
+            return;
+        }
+
+        ThumbnailVideoFrameDifference difference;
+        const bool baseline = !g_projection_sequence.has_previous_fingerprint;
+        if (!baseline)
+        {
+
+            difference = thumbnail_video_compare_frame_fingerprints(
+                g_projection_sequence.previous_fingerprint, fingerprint);
+            g_projection_sequence.last_difference = difference.mean_absolute_difference;
+            g_projection_sequence.last_changed_fraction = difference.changed_fraction;
+            if (!difference.significant)
+            {
+
+                ++g_projection_sequence.similar_samples;
+                app_log("projection-frame",
+                        "file=\"%s\" time=%.2f status=skipped-similar diff=%.2f changed=%.3f threshold=6.50/0.150 distinct=%u/%u attempts=%u",
+                        g_state.file_name, g_state.position_seconds,
+                        difference.mean_absolute_difference, difference.changed_fraction,
+                        g_projection_sequence.distinct_samples, kProjectionFrameMaxDistinctSamples,
+                        g_projection_sequence.attempts);
+                log_projection_sequence_summary();
+                return;
+            }
+        }
+
+        const ThumbnailVideoAnalysis analysis = thumbnail_video_analyze_rgba(
+            rgba.data(), sample_width, sample_height);
+        g_projection_sequence.previous_fingerprint = fingerprint;
+        g_projection_sequence.has_previous_fingerprint = true;
+        const VideoFormat active_format = video_format_get();
+        const ThumbnailProjectionEvidence* active_projection = &analysis.mono_projection;
+        if (active_format.stereo == VrStereo::SideBySide)
+        {
+
+            active_projection = &analysis.side_by_side_projection;
+        }
+        else if (active_format.stereo == VrStereo::TopBottom)
+        {
+
+            active_projection = &analysis.top_bottom_projection;
+        }
+        if (!thumbnail_video_projection_content_sufficient(*active_projection) ||
+            active_projection->hint == ThumbnailProjectionHint::InsufficientDetail)
+        {
+
+            ++g_projection_sequence.low_content_samples;
+            app_log("projection-frame",
+                    "file=\"%s\" time=%.2f status=skipped-low-content active_stereo=\"%s\" active_hint=%s diff=%.2f changed=%.3f content_tiles=%u content_regions=%u attempts=%u",
+                    g_state.file_name, g_state.position_seconds,
+                    video_format_stereo_name(active_format.stereo),
+                    thumbnail_projection_hint_name(active_projection->hint),
+                    difference.mean_absolute_difference, difference.changed_fraction,
+                    active_projection->content_active_tiles,
+                    active_projection->content_active_regions,
+                    g_projection_sequence.attempts);
+            app_log("projection-frame-hints",
+                    "mono=%s wrap=%.3f seam=%.3f fish=%.3f content=%u/64 regions=%u/9 sbs=%s wrap=%.3f seam=%.3f fish=%.3f content=%u/128 regions=%u/18 tb=%s wrap=%.3f seam=%.3f fish=%.3f content=%u/128 regions=%u/18",
+                    thumbnail_projection_hint_name(analysis.mono_projection.hint),
+                    analysis.mono_projection.wrap_score, analysis.mono_projection.wrap_gradient_ratio,
+                    analysis.mono_projection.fisheye_circle_score,
+                    analysis.mono_projection.content_active_tiles,
+                    analysis.mono_projection.content_active_regions,
+                    thumbnail_projection_hint_name(analysis.side_by_side_projection.hint),
+                    analysis.side_by_side_projection.wrap_score,
+                    analysis.side_by_side_projection.wrap_gradient_ratio,
+                    analysis.side_by_side_projection.fisheye_circle_score,
+                    analysis.side_by_side_projection.content_active_tiles,
+                    analysis.side_by_side_projection.content_active_regions,
+                    thumbnail_projection_hint_name(analysis.top_bottom_projection.hint),
+                    analysis.top_bottom_projection.wrap_score,
+                    analysis.top_bottom_projection.wrap_gradient_ratio,
+                    analysis.top_bottom_projection.fisheye_circle_score,
+                    analysis.top_bottom_projection.content_active_tiles,
+                    analysis.top_bottom_projection.content_active_regions);
+            log_projection_sequence_summary();
+            return;
+        }
+
+        ++g_projection_sequence.distinct_samples;
+        accumulate_projection_hint(g_projection_sequence.mono, analysis.mono_projection);
+        accumulate_projection_hint(g_projection_sequence.side_by_side,
+                                   analysis.side_by_side_projection);
+        accumulate_projection_hint(g_projection_sequence.top_bottom,
+                                   analysis.top_bottom_projection);
+
+        app_log("projection-frame",
+                "file=\"%s\" time=%.2f status=%s diff=%.2f changed=%.3f sample=%dx%d distinct=%u/%u attempts=%u",
+                g_state.file_name, g_state.position_seconds, baseline ? "baseline" : "accepted-distinct",
+                difference.mean_absolute_difference, difference.changed_fraction,
+                sample_width, sample_height, g_projection_sequence.distinct_samples,
+                kProjectionFrameMaxDistinctSamples, g_projection_sequence.attempts);
+        app_log("projection-frame-hints",
+                "mono=%s wrap=%.3f seam=%.3f fish=%.3f content=%u/64 regions=%u/9 sbs=%s wrap=%.3f seam=%.3f fish=%.3f content=%u/128 regions=%u/18 tb=%s wrap=%.3f seam=%.3f fish=%.3f content=%u/128 regions=%u/18",
+                thumbnail_projection_hint_name(analysis.mono_projection.hint),
+                analysis.mono_projection.wrap_score, analysis.mono_projection.wrap_gradient_ratio,
+                analysis.mono_projection.fisheye_circle_score,
+                analysis.mono_projection.content_active_tiles,
+                analysis.mono_projection.content_active_regions,
+                thumbnail_projection_hint_name(analysis.side_by_side_projection.hint),
+                analysis.side_by_side_projection.wrap_score,
+                analysis.side_by_side_projection.wrap_gradient_ratio,
+                analysis.side_by_side_projection.fisheye_circle_score,
+                analysis.side_by_side_projection.content_active_tiles,
+                analysis.side_by_side_projection.content_active_regions,
+                thumbnail_projection_hint_name(analysis.top_bottom_projection.hint),
+                analysis.top_bottom_projection.wrap_score,
+                analysis.top_bottom_projection.wrap_gradient_ratio,
+                analysis.top_bottom_projection.fisheye_circle_score,
+                analysis.top_bottom_projection.content_active_tiles,
+                analysis.top_bottom_projection.content_active_regions);
+        log_projection_sequence_summary();
     }
 
     void release_analysis_slot(AnalysisPboSlot& slot)
@@ -1318,6 +1845,8 @@ void media_player_shutdown(void)
     }
 
     destroy_analysis_resources();
+    destroy_projection_target();
+    reset_projection_frame_sequence();
     vr_preview_shutdown();
     destroy_render_target();
 
@@ -1727,6 +2256,11 @@ void media_player_render(int width, int height)
 
             set_mpv_error("Video rendering failed", render_result);
         }
+        else
+        {
+
+            sample_projection_frame_if_due();
+        }
     }
 
     g_state.video_texture = g_video_texture;
@@ -1879,6 +2413,111 @@ bool media_player_get_analysis_frame(unsigned char* rgba, int width, int height)
     g_gl.bind_framebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(previous_read));
     g_gl.bind_framebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(previous_draw));
 
+    return true;
+}
+
+bool media_player_get_projection_frame(unsigned char* rgba, int width, int height)
+{
+
+    if (!g_render_context || !g_state.loaded || !g_framebuffer || !rgba ||
+        width <= 0 || height <= 0 || !g_gl.blit_framebuffer ||
+        g_texture_width <= 0 || g_texture_height <= 0)
+    {
+
+        return false;
+    }
+
+    if (!ensure_projection_target(width, height))
+    {
+
+        return false;
+    }
+
+    GLint source_x0 = 0;
+    GLint source_y0 = 0;
+    GLint source_x1 = g_texture_width;
+    GLint source_y1 = g_texture_height;
+    double source_aspect = g_state.video_display_aspect;
+    if (!(source_aspect > 0.0) && g_state.video_display_width > 0 &&
+        g_state.video_display_height > 0)
+    {
+
+        source_aspect = static_cast<double>(g_state.video_display_width) /
+                        g_state.video_display_height;
+    }
+    if (!(source_aspect > 0.0) && g_state.video_width > 0 && g_state.video_height > 0)
+    {
+
+        source_aspect = static_cast<double>(g_state.video_width) *
+                        std::max(0.01, g_state.video_pixel_aspect) / g_state.video_height;
+    }
+
+    const double target_aspect = static_cast<double>(g_texture_width) / g_texture_height;
+    if (source_aspect > 0.0 && std::isfinite(source_aspect) && target_aspect > 0.0)
+    {
+
+        if (target_aspect > source_aspect)
+        {
+
+            const int crop_width = std::clamp(
+                static_cast<int>(std::lround(g_texture_height * source_aspect)), 1, g_texture_width);
+            source_x0 = (g_texture_width - crop_width) / 2;
+            source_x1 = source_x0 + crop_width;
+        }
+        else if (target_aspect < source_aspect)
+        {
+
+            const int crop_height = std::clamp(
+                static_cast<int>(std::lround(g_texture_width / source_aspect)), 1, g_texture_height);
+            source_y0 = (g_texture_height - crop_height) / 2;
+            source_y1 = source_y0 + crop_height;
+        }
+    }
+
+    GLint previous_read = 0;
+    GLint previous_draw = 0;
+    GLint previous_pack = 0;
+    GLint previous_pack_buffer = 0;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous_read);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previous_draw);
+    glGetIntegerv(GL_PACK_ALIGNMENT, &previous_pack);
+    if (g_gl.bind_buffer)
+    {
+
+        glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &previous_pack_buffer);
+        g_gl.bind_buffer(GL_PIXEL_PACK_BUFFER, 0);
+    }
+
+    app_log("projection-readback",
+            "file=\"%s\" source=%dx%d crop=(%d,%d)-(%d,%d) aspect=%.3f sample=%dx%d",
+            g_state.file_name, g_texture_width, g_texture_height, source_x0, source_y0,
+            source_x1, source_y1, source_aspect, width, height);
+
+    const auto readback_start = std::chrono::steady_clock::now();
+    g_gl.bind_framebuffer(GL_READ_FRAMEBUFFER, g_framebuffer);
+    g_gl.bind_framebuffer(GL_DRAW_FRAMEBUFFER, g_projection_framebuffer);
+    g_gl.blit_framebuffer(source_x0, source_y0, source_x1, source_y1,
+                          0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    g_gl.bind_framebuffer(GL_READ_FRAMEBUFFER, g_projection_framebuffer);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    const double readback_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - readback_start).count();
+    if (readback_ms >= 5.0)
+    {
+
+        app_log("media", "SLOW projection frame readback %.2fms (%dx%d)",
+                readback_ms, width, height);
+    }
+
+    g_gl.bind_framebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(previous_read));
+    g_gl.bind_framebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(previous_draw));
+    glPixelStorei(GL_PACK_ALIGNMENT, previous_pack);
+    if (g_gl.bind_buffer)
+    {
+
+        g_gl.bind_buffer(GL_PIXEL_PACK_BUFFER, static_cast<GLuint>(previous_pack_buffer));
+    }
     return true;
 }
 
@@ -2139,6 +2778,7 @@ bool media_player_open(const std::filesystem::path& path)
         return false;
     }
 
+    reset_projection_frame_sequence();
     const std::u8string path_utf8 = path.u8string();
     const std::string path_string(reinterpret_cast<const char*>(path_utf8.data()), path_utf8.size());
     int pause_flag = 1;
@@ -2245,6 +2885,7 @@ bool media_player_stop(void)
     }
 
     media_player_discard_analysis_readbacks();
+    reset_projection_frame_sequence();
 
     g_force_next_render = true;
     g_state.loaded = false;
@@ -2544,6 +3185,11 @@ void media_player_set_vr_preview_view(float, float, float)
 }
 
 bool media_player_get_analysis_frame(unsigned char*, int, int)
+{
+    return false;
+}
+
+bool media_player_get_projection_frame(unsigned char*, int, int)
 {
     return false;
 }
