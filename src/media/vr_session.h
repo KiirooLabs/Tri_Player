@@ -30,8 +30,8 @@
  *
  * CONTROLLER / HEAD INPUT
  * -----------------------
- * VrControllerInputState stores an aim pose, trigger state/value, and vertical
- * thumbstick value for one controller. VrSessionInputState contains left/right
+ * VrControllerInputState stores an aim pose, trigger state/value, and horizontal
+ * and vertical thumbstick values for one controller. VrSessionInputState contains left/right
  * snapshots and their toggle button states. Pose positions/quaternions are in the
  * OpenXR LOCAL space; quaternion order is x/y/z/w.
  *
@@ -100,6 +100,7 @@ struct VrControllerInputState
     float aim_orientation[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     bool trigger_down = false;
     float trigger_value = 0.0f;
+    float thumbstick_x = 0.0f;
     float thumbstick_y = 0.0f;
 };
 
@@ -127,9 +128,11 @@ void vr_session_set_keyboard(bool visible, const float position[3], const float 
                              float width_m, float height_m);
 void vr_session_set_video_view(float yaw_degrees, float pitch_degrees, float camera_fov_degrees);
 void vr_session_set_flat_perspective_world_orientation(const float orientation_xyzw[4], bool enabled);
+void vr_session_reset_image_anchor(void);
 void vr_session_render_frame(unsigned int source_texture,
                              int source_width,
                              int source_height,
-                             const VideoFormat& format);
+                             const VideoFormat& format,
+                             bool image_source = false);
 
 #endif

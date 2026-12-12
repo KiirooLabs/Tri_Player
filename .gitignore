@@ -7,8 +7,17 @@ third_party/*
 !third_party/mpv/
 third_party/mpv/*
 !third_party/mpv/README.md
+
 # per-user runtime state
 imgui.ini
 devices.ini
 bookmarks.txt
 browser_bookmarks.txt
+
+# local AI installation artifacts
+**/.venv/
+**/uv-cache/
+**/DepthAnythingV2/python/
+**/DepthAnythingV2/model/
+**/DepthAnythingV2/install_manifest.json
+**/DepthAnythingV2.install.log

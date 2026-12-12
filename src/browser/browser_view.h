@@ -49,8 +49,10 @@
  *
  * STATE QUERIES
  * -------------
- * browser_view_is_open() reports panel visibility/state; browser_view_is_page_fullscreen()
- * reports website-requested fullscreen mode; browser_view_has_input_focus() tells
+ * browser_view_is_open() reports whether the Chrome/CDP session exists;
+ * browser_view_is_panel_visible() reports whether its UI panel is visible;
+ * browser_view_is_page_fullscreen() reports website-requested fullscreen mode;
+ * browser_view_has_input_focus() tells
  * the app whether Browser input currently owns keyboard/text focus.
  *
  * DRAWING AND NATIVE WINDOW PLACEMENT
@@ -121,14 +123,22 @@ enum class BrowserRenderSurface
 void browser_view_open(void);
 void browser_view_open_url(const std::string& url);
 void browser_view_close(void);
+void browser_view_hide(void);
 void browser_view_set_capture_visible(bool visible);
 void browser_view_shutdown(void);
+void browser_view_clear_manga_cache(void);
 void browser_view_notify_chrome_closed(void);
 bool browser_view_is_open(void);
+bool browser_view_is_panel_visible(void);
+bool browser_view_vr_manga_auto_view_active(void);
+bool browser_view_vr_manga_reader_owns_current_image(void);
+bool browser_view_vr_manga_page_ready(void);
+bool browser_view_vr_click_manga_page_quadrant(int direction);
 bool browser_view_is_page_fullscreen(void);
 bool browser_view_has_input_focus(void);
 bool browser_view_vr_keyboard_active(void);
 void browser_view_vr_keyboard_draw(float width, float height);
+void browser_view_update(void);
 void browser_view_draw(ImVec2 size, BrowserRenderSurface surface = BrowserRenderSurface::Desktop);
 void browser_view_sync_chrome_behind(void* host_window);
 void browser_view_draw_fullscreen(ImVec2 screen_pos, ImVec2 size);

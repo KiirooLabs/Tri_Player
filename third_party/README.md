@@ -24,3 +24,13 @@ Generated build output and caches are not third-party source dependencies and
 should be excluded from source archives. Keep the license and notice files
 provided with each dependency; see the repository-root `THIRD_PARTY_NOTICES.md`
 for the project-level dependency summary.
+
+The optional Depth Anything V2 Small runtime and checkpoint are installed on
+demand by the application. The model, managed Python installation, virtual
+environment, and downloaded packages live under the user's LocalAppData
+directory, not in this source tree or the CMake build tree. CMake copies the
+installer and worker scripts from `resources/ai/` beside `Tri_Player.exe`; keep
+that directory in release packages so the feature can be installed later. Do
+not vendor model weights or Python environments into a release unless their
+exact licenses and redistribution requirements have been reviewed. See
+[`docs/AI_MODELS_AND_LICENSES.md`](../docs/AI_MODELS_AND_LICENSES.md).

@@ -11,6 +11,7 @@
  * - The libmpv implementation is enabled through the CMake build option.
  */
 #include "media/media_player.h"
+#include "ai/depth_inference.h"
 #include "media/thumbnail_video_analysis.h"
 #include "media/video_format.h"
 #include "media/vr_preview.h"
@@ -2799,6 +2800,14 @@ bool media_player_open(const std::filesystem::path& path)
         app_log("media", "mpv loadfile failed: %s", mpv_error_string(result));
         set_mpv_error("Could not open the selected video", result);
         return false;
+    }
+
+    if (depth_inference_is_enabled())
+    {
+
+        depth_inference_set_enabled(false);
+        app_log("depth-inference", "Depth feature disabled because a video was loaded: '%ls'",
+                path.c_str());
     }
 
     pause_flag = 1;

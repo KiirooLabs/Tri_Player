@@ -1,16 +1,16 @@
 # Tri_Player architecture
 
-Tri_Player is a Windows desktop media player with optional OpenXR headset output and BLE device control. The current desktop application combines video browsing/playback, projection and stereo-format controls, a floating VR control panel, an embedded Chrome-based web Browser panel (desktop and VR), funscript playback for the Keon 2 and PowerBlow, live position input from a local Buttplug client, and video-derived motor selection for PowerShot.
+Tri_Player is a Windows desktop media player with optional OpenXR headset output and BLE device control. The current desktop application combines video playback and still-image browsing, projection and stereo-format controls, a floating VR control panel, an embedded Chrome-based Browser panel (desktop and VR), funscript playback for the Keon 2 and PowerBlow, live position input from a local Buttplug client, and video-derived motor selection for PowerShot. The image path also includes an optional local Depth Anything V2 Small worker and a six-layer 2.5D manga renderer. OpenXR see-through mode adds alpha-blended chroma-key compositing when the active runtime supports it.
 
-The project builds two executables:
+The project builds one application executable:
 
-- `Tri_Player.exe` (CMake target `Tri_Player`): the GLFW, Dear ImGui, OpenGL, media, desktop UI, browser, networking, and OpenXR-capable application.
+- `Tri_Player.exe` (CMake target `Tri_Player`): the GLFW, Dear ImGui, OpenGL, media, desktop UI, browser, networking, and OpenXR-capable application. CMake also builds internal static libraries for shared core, BLE, and ImGui code; these are not separate executables.
 
 Key module boundaries:
 
 - Device drivers do not include UI code or call one another.
 - `net/live_input` is the one module that calls several drivers (Keon, PowerBlow, PowerShot) directly; it also calls into `script_playback` to arbitrate control (see [Live Buttplug input](#live-buttplug-input)).
-- `browser/` depends on `core/` and Dear ImGui only (the UI hands it icon textures); it does not talk to device drivers.
+- `browser/` owns Chrome lifecycle, CDP, capture, and the desktop/VR Browser surfaces. Its hidden manga-reader path integrates with `ai/depth_inference`, `media/image_viewer`, and `media/manga_scene_renderer`; Browser session startup also starts the loopback Buttplug server. It does not call device-driver APIs directly.
 - The Keon uses `ble_backend.h`, the existing single-device low-latency path.
 - PowerBlow and PowerShot use `ble_aux.h`, with separate `BleAuxConnection` handles backed by a shared auxiliary scanner/pool.
 - BLE backends do not depend on the device drivers or funscript parser.
@@ -31,6 +31,8 @@ The UI/render thread owns:
 
 `vr_ui_render()` runs before the desktop ImGui `NewFrame`. When an OpenXR session is running, it switches to a separate ImGui context and draws the floating panel into its own OpenXR quad-layer swapchain. The regular desktop ImGui context is restored before the desktop UI is drawn. The panel and desktop windows share relevant draw routines/state, but the panel is not a desktop overlay texture.
 
+`shutdown_application()` keeps the OpenGL context current while it stops the depth inference and installer processes, Browser/Chrome workers, and OpenXR session, then releases the manga scene renderer and still-image texture before destroying the context. The temporary Browser manga cache is cleared during this orderly shutdown path.
+
 `media_player_update()` publishes a value-copy media-state snapshot. Playback and analysis workers consume this snapshot rather than reading mutable UI-owned `MediaPlayerState`. UI callbacks submit media/device commands; they do not perform device GATT operations.
 
 On Windows, GLFW's normal event polling can remain inside the operating system's modal window-resize loop. `app.cpp` therefore also draws a frame from the GLFW window-refresh callback and guards `draw_frame` against re-entry.
@@ -50,6 +52,40 @@ A playback scheduler worker wakes approximately every 4 ms and samples the publi
 3. sends a neutral/top position to PowerBlow when playback is not active.
 
 While live Buttplug input is active the scheduler stops publishing the media clock to the Keon and the auxiliary devices (see [Live Buttplug input](#live-buttplug-input)). The scheduler uses media time, not elapsed wall-clock guesses, so pause, seek, and scrub are reflected in the next update. Keon handles its own measured write-to-motion compensation and segment timing. PowerBlow derives its suction state/intensity from the current interpolated position and has its own timed release logic. See the device pages for protocol-specific behaviour.
+
+## Still-image browsing and manga depth scenes
+
+The desktop and VR media explorers have an **Images** mode alongside video browsing. Image entries are selected from the current folder and opened by `image_viewer.*`, a separate Windows Imaging Component (WIC) decoder and OpenGL texture owner. It does not create, pause, or control an mpv instance, so still-image viewing is independent of the optional libmpv video backend. The loader decodes the first WIC frame to RGBA and checks the image against the current OpenGL maximum texture size. The explorer filters by common raster extensions (PNG, JPEG, BMP, GIF, TIFF, ICO, WebP, HEIC/HEIF, AVIF, and JPEG XR/WDP variants); actual decoding still depends on the WIC codecs available on the Windows installation. Multi-frame formats currently display their first frame. Generated `*_depth.png` files are omitted from normal image browsing.
+
+Images are presented as Perspective + Mono with automatic aspect handling. In OpenXR the first image establishes a world-space image anchor; replacing it keeps that anchor. Either controller's horizontal thumbstick can move to the adjacent filename-sorted image in the same folder. Navigation is edge-triggered and must return to the neutral range before another step; it does not wrap past the first or last image.
+
+### Depth model installation and inference
+
+The desktop **Depth** menu installs the single supported model, **Depth Anything V2 Small**, on demand. The build copies `resources/ai/depth_anything_v2_install.ps1` and `resources/ai/depth_anything_v2_worker.py` beside the executable; both files must remain under `resources/ai/` in a release package. The installer launches a separate PowerShell process and creates a private managed CPython 3.12.16 environment with uv 0.13.14, PyTorch 2.15.0, Transformers 5.27.0, SafeTensors 0.8.0, Pillow 13.0.0, Hugging Face Hub 2.7.0, and NumPy 2.5.5. PyTorch's accelerator package is selected automatically; the worker chooses CUDA first, then XPU, then CPU. A successful install records the resolved `pip freeze`, dependency metadata inventory, model hash/revision, selected device, and a synthetic-image inference smoke-test result in its manifest. This is a per-install package inventory, not a complete legal SBOM or redistribution audit.
+
+The downloaded environment and model live under `%LOCALAPPDATA%\Tri_Player\AI\DepthAnythingV2\`; installer and inference logs are stored under `%LOCALAPPDATA%\Tri_Player\AI\`. No system Python is required. The checkpoint is the official Transformers repository `depth-anything/Depth-Anything-V2-Small-hf`, pinned to revision `5426e4f0f36572d16453bbda7a8389317b1bef99`. The installer verifies the expected model file size and SHA-256 before it marks the setup ready.
+
+When Depth is enabled, the app starts a long-lived Python worker process and leaves the model loaded while the feature remains enabled. C++ and Python communicate through standard-input/standard-output pipes using line-delimited JSON requests and status messages; worker diagnostics are written to the inference log. The child process is placed in a Windows Job object configured to terminate its process tree when the job closes. Turning Depth off terminates the worker and releases its model/GPU allocations. The installer uses the same process-containment pattern so application shutdown can stop an active install.
+
+Each local source image produces a sibling `<source-stem>_depth.png` 16-bit grayscale map at the source dimensions. A saved map can be reused when it is a valid 16-bit grayscale PNG, has matching dimensions where those are known, and is at least as recent as the source file. Opening a generated `_depth.png` displays it as a normal image but does not recursively request another depth map. The Depth master control can load the model ahead of the next image; with an image already open it queues that image immediately.
+
+Inference has one active request and one pending slot. A new page does not cancel the active inference; it replaces the pending request so the newest queued page is processed next. Duplicate active/pending paths are suppressed. The worker may still finish and save a depth map for the older page, but the app only promotes a result to the visible 2.5D scene when the completed request's `input_path` matches the image currently open. This prevents a late result for a page that has already been replaced from taking over the headset view. Disabling Depth is the cancellation path for active inference; it terminates the worker process. This is not per-request cooperative cancellation.
+
+### Browser manga capture and page navigation
+
+The VR Browser exposes **Enable Depth** when Depth is enabled and the page inspector has accepted an image candidate. `cdp_client_inspect_page_images()` inspects DOM `<img>` elements, including `currentSrc`, `src`, responsive `srcset` and `<picture>` sources, and common lazy-load attributes. It records the browser page URL, natural and displayed dimensions, visible/viewport state, element position, and descriptive DOM metadata. Candidate ranking is heuristic: it favours loaded, visible, large, tall/portrait page-like images and down-ranks small or likely decorative assets. A candidate is selectable only when the image is complete, has decoded natural dimensions, has a usable source URL, and clears the ranking threshold. Lazy-load attributes are recorded for diagnosis/retry, but a placeholder without decoded dimensions is not selected as the page image.
+
+Inspection results carry the URL of the page from which they were obtained. Before using a result, the Browser checks that this URL still matches the current page; capture callbacks also carry a generation value so superseded work cannot replace a newer capture state. For HTTP(S) images, the original image response body is retrieved through the Chrome DevTools Protocol network request record. `blob:` and `data:` page-context sources are extracted through the page. This path captures the image bytes, not a Browser screenshot. It supports common DOM image elements and source variants; it is a heuristic reader integration, not a site-specific adapter, and canvas-only readers or unusual page layouts may not expose a selectable image. No broad compatibility claim is made for untested reader sites.
+
+Captured originals are saved under `%LOCALAPPDATA%\Tri_Player\MangaCache\`, grouped by source host/path and keyed by a hash of the image URL. MIME type determines the retained image extension where recognised. A cached original can be reused during the application session; the Browser clears this manga cache during orderly application shutdown.
+
+After the first manual capture, the hidden Browser reader continues inspecting subsequent pages while its auto-view mode and Depth remain enabled. A newly captured image opens flat immediately while inference runs. The scene is promoted automatically when its matching depth map is ready. Controller horizontal thumbstick input clicks the left or right side of the displayed page in the Browser to turn the reader page; the page-turn input is locked while the new image is being captured and prepared. Capture/inference failures and scene-preparation timeout paths leave the flat image available and release the navigation lock so the reader can recover. While auto-view is active and Depth remains enabled, hiding the Browser panel or using its close action only hides the panel; the hidden reader continues running. Disabling Depth ends auto-view and releases any page-change wait. With auto-view inactive, closing the Browser clears its view state and stops capture, while the dedicated Chrome process remains under application lifecycle management until shutdown.
+
+### 2.5D layer renderer
+
+`manga_scene_renderer.*` loads the source image and its 16-bit grayscale depth map through WIC, requires matching dimensions, and rejects images over 8 megapixels or beyond the GPU texture limit. It partitions source pixels into six depth bins and creates six RGBA textures whose alpha masks isolate the corresponding pixels. The masks overlap by a two-pixel neighbourhood to reduce visible gaps between adjacent layers. The OpenXR renderer draws these planes at different distances relative to the tracked eye and the image's world anchor. The base image plane is 2.4 m from the viewer with a 2.4 m base height; depth strength ranges from 0 to 0.30 m and defaults to 0.30 m. When a scene exists, the desktop Depth menu and VR playback bar expose a 2.5D layer toggle, a depth-strength slider, and a return-to-flat-image action. The slider is disabled while the scene is set to flat.
+
+This is an approximate six-plane parallax effect driven by monocular depth estimates. It is not a reconstructed mesh, a semantic segmentation system, or a full 3D scene: the renderer does not synthesize hidden background pixels, so occlusion boundaries and regions that the depth model misclassifies can remain visible as artefacts. If scene preparation fails or a request is not yet complete, the original flat image remains available.
 
 ## BLE device lifecycle and threading
 
@@ -73,7 +109,7 @@ The frame path is latest-frame-wins: there is at most one pending CPU analysis f
 
 ## Live Buttplug input
 
-`net/buttplug_server.*` runs a local WebSocket server (default port 12345, `buttplug_server::kDefaultPort`) that speaks Buttplug MessageVersion 3. It binds to loopback only; IPv4 and IPv6 listeners are attempted independently so `localhost` works either way. It presents one simulated linear stroker (device index 0, named after `KEON_DEVICE_NAME`) and accepts `LinearCmd` (position 0.0–1.0, duration 1–60000 ms), `StopDeviceCmd` and `StopAllDevices`. WebSocket callbacks run on an IXWebSocket worker thread and only hand work off; they never perform BLE I/O.
+`net/buttplug_server.*` runs a local WebSocket server (default port 12345, `buttplug_server::kDefaultPort`) that speaks Buttplug MessageVersion 3. The Browser starts this endpoint as part of Browser-session startup; it remains available until application shutdown. It binds to loopback only; IPv4 and IPv6 listeners are attempted independently so `localhost` works either way. It presents one simulated linear stroker (device index 0, named after `KEON_DEVICE_NAME`) and accepts `LinearCmd` (position 0.0–1.0, duration 1–60000 ms), `StopDeviceCmd` and `StopAllDevices`. WebSocket callbacks run on an IXWebSocket worker thread and only hand work off; they never perform BLE I/O.
 
 `net/live_input.*` consumes those callbacks and runs its own position worker. On the first live command it:
 
@@ -92,7 +128,7 @@ The Browser is an embedded view of a dedicated Chrome instance:
 - `browser_capture.*` selects the capture backend. Windows.Graphics.Capture (`browser_wgc_capture.*`) is preferred and is cropped to the page viewport; the CDP `Page.startScreencast` JPEG path (decoded with WIC) is the fallback. Only the newest frame is kept and the GL thread uploads it to a texture. Screencast/capture is enabled only while a Browser surface is actually visible.
 - `browser_view.*` draws the panel on three surfaces: desktop, desktop fullscreen (when the page enters its own fullscreen mode), and the VR panel. While the desktop Browser is shown, the native Chrome window is kept directly behind the Tri_Player window.
 
-In VR, the Browser is its own spatial window with a pose independent of the main VR menu. Holding the trigger on its header enters point-to-place mode: the panel follows the controller aim ray at a set depth (adjustable with the thumbstick, 0.65–4 m) and always faces the headset. Text entry uses an in-app VR keyboard drawn on the same Browser quad. It inherits the Browser window's existing physical scale; grabbing the keyboard header moves it around the user, and either thumbstick moves it closer or farther. When text entry ends, the Browser quad returns to its saved pose.
+In VR, the Browser is its own spatial window with a pose independent of the main VR menu. Holding the trigger on its header enters point-to-place mode: the panel follows the controller aim ray at a set depth (adjustable with the thumbstick, 0.65–4 m) and always faces the headset. Text entry uses an in-app VR keyboard drawn on the same Browser quad. It inherits the Browser window's existing physical scale; grabbing the keyboard header moves it around the user, and either thumbstick moves it closer or farther. When text entry ends, the Browser quad returns to its saved pose. The Browser also supports trigger-drag text selection in editable webpage input/textarea fields and in the address bar. The selected range is retained and visibly highlighted while the VR keyboard is open; typing replaces the selected range, while normal caret editing remains available when there is no selection. This is implemented for editable text controls, not arbitrary webpage text selection.
 
 ## Video format, desktop projection, and headset output
 
@@ -118,6 +154,12 @@ On Windows, CMake fetches the Khronos OpenXR-SDK `release-1.1.65` source and bui
 The OpenXR frame loop waits for the predicted display time, locates the two stereo views, renders each eye to its own swapchain, and submits a projection layer. Source projection and stereo layout follow the selected `VideoFormat`. The view uses headset orientation/pose; this is a projected video surface rather than a general 6-DoF world scene.
 
 A flat Perspective + Mono video can be locked to a world-space orientation during view manipulation so zooming and subsequent head turns do not make the flat image drift with the HMD. Other projection/stereo formats use the normal tracked view mapping. Controller-based view manipulation is implemented separately from panel placement.
+
+### See-through AR and chroma key
+
+The VR panel's **AR** control switches the OpenXR environment blend mode from the session's normal opaque mode to `XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND`. The option is offered only when the active runtime advertises both opaque and alpha-blend modes; otherwise the UI reports AR unavailable. The runtime/headset is responsible for showing the environment behind transparent pixels. The feature is therefore an alpha-blended media layer with chroma keying, not a camera/passthrough implementation owned by Tri_Player.
+
+The AR settings use the same video projection renderer as the normal headset view. The user can choose a manual key colour or sample up to three background-colour areas by aiming a controller ray at the displayed video. Similarity threshold, edge softness, spill reduction, edge-connected subject protection, and a black/white matte preview tune the shader mask. These controls and sampled colours are session state; they are not persisted as user preferences. The keyer is colour-based and does not perform semantic foreground segmentation. Exit AR returns the session to its default environment blend mode.
 
 ### Floating VR control panel
 
@@ -174,7 +216,7 @@ The default CMake options are:
 | `TRI_PLAYER_ENABLE_LIBMPV` | `OFF` | Enable the libmpv media backend |
 | `MPV_ROOT` | `third_party/mpv` | Windows libmpv package location |
 
-CMake fetches GLFW 3.4, IXWebSocket v12.1.0 (built without TLS or zlib; both of its endpoints are loopback-only), and nlohmann/json 3.12.0. On Windows it also fetches OpenXR-SDK 1.1.65. When libmpv is enabled, it fetches the matching mpv public headers. The `Tri_Player` target produces the main application executable. See [third-party dependencies](../third_party/README.md) and [third-party notices](../THIRD_PARTY_NOTICES.md).
+CMake fetches GLFW 3.4, IXWebSocket v12.1.0 (built without TLS or zlib; both of its endpoints are loopback-only), and nlohmann/json 3.12.0. On Windows it also fetches OpenXR-SDK 1.1.65. When libmpv is enabled, it fetches the matching mpv public headers. The `Tri_Player` target produces the main application executable and copies the two AI installer/worker scripts to `resources/ai/` beside it. Keep that directory in release packages even when the optional AI model has not been installed; the model and Python environment are downloaded to LocalAppData on demand. See [third-party dependencies](../third_party/README.md), [AI model licensing](AI_MODELS_AND_LICENSES.md), and [third-party notices](../THIRD_PARTY_NOTICES.md).
 
 ## Diagnostics and reverse engineering
 
@@ -193,3 +235,4 @@ CMake fetches GLFW 3.4, IXWebSocket v12.1.0 (built without TLS or zlib; both of 
 - [PowerShot protocol and output modes](devices/powershot.md)
 - [Third-party dependencies layout](../third_party/README.md)
 - [Third-party licenses](../THIRD_PARTY_NOTICES.md)
+- [AI model, runtime, and licensing details](AI_MODELS_AND_LICENSES.md)

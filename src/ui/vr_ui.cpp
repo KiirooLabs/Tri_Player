@@ -23,6 +23,7 @@
 #include "media/vr_session.h"
 #include "media/vr_preview.h"
 #include "media/media_player.h"
+#include "media/image_viewer.h"
 #include "media/video_format.h"
 #include "ui/ui_desktop.h"
 #include "browser/browser_view.h"
@@ -36,6 +37,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -114,7 +116,9 @@ float g_video_view_fov = 90.0f;
 float g_flat_perspective_world_orientation[4] = {0.0f, 0.0f, 0.0f, 1.0f};
 bool g_flat_perspective_world_orientation_valid = false;
 bool g_flat_perspective_video_was_loaded = false;
+bool g_flat_perspective_image_was_loaded = false;
 char g_flat_perspective_last_file_name[260] = {};
+std::filesystem::path g_flat_perspective_last_image_path;
 bool g_video_view_dragging = false;
 int g_video_view_drag_hand = -1;
 bool g_suppress_panel_trigger_until_release = false;
@@ -1376,7 +1380,7 @@ void vr_ui_render(void)
     if (!session_running)
     {
 
-        browser_view_set_capture_visible(browser_view_is_open());
+        browser_view_set_capture_visible(browser_view_is_panel_visible());
         end_video_view_drag();
         end_browser_panel_positioning();
         end_keyboard_panel_positioning();
@@ -1531,6 +1535,12 @@ void vr_ui_render(void)
     }
 
     const bool browser_page_active = ui_vr_browser_page_active();
+    const ImageViewerState& current_image_state = image_viewer_get_state();
+    const bool image_active = current_image_state.loaded;
+    const bool browser_image_owns_current =
+        browser_view_vr_manga_reader_owns_current_image();
+    const bool browser_manga_reader_active = browser_image_owns_current ||
+        (!image_active && browser_page_active && browser_view_vr_manga_auto_view_active());
     const bool keyboard_active = browser_view_vr_keyboard_active();
     if (keyboard_active != g_previous_keyboard_active)
     {
@@ -1557,15 +1567,108 @@ void vr_ui_render(void)
 
     const VideoFormat current_video_format = video_format_get();
     const MediaPlayerState& current_player_state = media_player_get_state();
-    const bool flat_perspective_view =
+    static bool image_navigation_armed = true;
+    static bool browser_manga_navigation_armed = true;
+    const float left_thumbstick_x = std::isfinite(input.left.thumbstick_x)
+        ? input.left.thumbstick_x : 0.0f;
+    const float right_thumbstick_x = std::isfinite(input.right.thumbstick_x)
+        ? input.right.thumbstick_x : 0.0f;
+    const float strongest_thumbstick_x =
+        std::fabs(left_thumbstick_x) >= std::fabs(right_thumbstick_x)
+            ? left_thumbstick_x : right_thumbstick_x;
+    if (!browser_manga_reader_active)
+    {
+
+        browser_manga_navigation_armed = true;
+    }
+    else if (browser_view_vr_manga_auto_view_active() &&
+             !browser_view_vr_manga_page_ready())
+    {
+
+        browser_manga_navigation_armed = false;
+    }
+    else if (std::fabs(left_thumbstick_x) <= 0.25f &&
+             std::fabs(right_thumbstick_x) <= 0.25f)
+    {
+
+        browser_manga_navigation_armed = true;
+    }
+    else if (browser_manga_navigation_armed &&
+             std::fabs(strongest_thumbstick_x) >= 0.65f && !keyboard_active)
+    {
+
+        if (browser_view_vr_click_manga_page_quadrant(
+                strongest_thumbstick_x < 0.0f ? -1 : 1))
+        {
+
+            browser_manga_navigation_armed = false;
+        }
+    }
+
+    if (browser_manga_reader_active)
+    {
+
+        image_navigation_armed = true;
+    }
+    else if (!image_active)
+    {
+
+        image_navigation_armed = true;
+    }
+    else if (std::fabs(left_thumbstick_x) <= 0.25f &&
+             std::fabs(right_thumbstick_x) <= 0.25f)
+    {
+
+        image_navigation_armed = true;
+    }
+    else if (image_navigation_armed && std::fabs(strongest_thumbstick_x) >= 0.65f)
+    {
+
+        ui_image_navigate(strongest_thumbstick_x < 0.0f ? -1 : 1);
+        image_navigation_armed = false;
+    }
+
+    const bool flat_perspective_view = image_active ||
         current_video_format.projection == VrProjection::Perspective;
-    if (!flat_perspective_view || !current_player_state.loaded)
+    if (!flat_perspective_view || (!current_player_state.loaded && !image_active))
     {
 
         g_flat_perspective_world_orientation_valid = false;
         g_flat_perspective_video_was_loaded = false;
+        g_flat_perspective_image_was_loaded = false;
         g_flat_perspective_last_file_name[0] = '\0';
+        g_flat_perspective_last_image_path.clear();
         vr_session_set_flat_perspective_world_orientation(nullptr, false);
+    }
+    else if (image_active)
+    {
+
+        const bool first_image = !g_flat_perspective_image_was_loaded;
+        const bool new_image = first_image ||
+                               g_flat_perspective_last_image_path != current_image_state.path;
+        if (!g_flat_perspective_world_orientation_valid || first_image)
+        {
+
+            vr_session_reset_image_anchor();
+            if (anchor_flat_perspective_view_to_head())
+            {
+
+                g_flat_perspective_image_was_loaded = true;
+                g_flat_perspective_video_was_loaded = false;
+                g_flat_perspective_last_image_path = current_image_state.path;
+            }
+        }
+        else
+        {
+
+            if (new_image)
+            {
+
+                g_flat_perspective_last_image_path = current_image_state.path;
+                app_log("vr_ui", "Replacement image kept the existing world-space image anchor");
+            }
+            vr_session_set_flat_perspective_world_orientation(g_flat_perspective_world_orientation, true);
+        }
     }
     else
     {
@@ -1580,6 +1683,7 @@ void vr_ui_render(void)
             {
 
                 g_flat_perspective_video_was_loaded = true;
+                g_flat_perspective_image_was_loaded = false;
                 std::snprintf(g_flat_perspective_last_file_name,
                               sizeof(g_flat_perspective_last_file_name), "%s",
                               current_player_state.file_name);
@@ -1625,7 +1729,7 @@ void vr_ui_render(void)
         g_pending_scroll_delta = 0.0f;
         g_thumbstick_scroll_active = false;
     }
-    browser_view_set_capture_visible(g_panel_visible && browser_page_active && browser_view_is_open());
+    browser_view_set_capture_visible(g_panel_visible && browser_page_active && browser_view_is_panel_visible());
     if (!browser_page_active)
     {
 
@@ -1724,6 +1828,11 @@ void vr_ui_render(void)
                 if (flat_perspective_view)
                 {
 
+                    if (image_active)
+                    {
+
+                        vr_session_reset_image_anchor();
+                    }
                     anchor_flat_perspective_view_to_head();
                 }
 
@@ -1735,6 +1844,11 @@ void vr_ui_render(void)
                 if (flat_perspective_view)
                 {
 
+                    if (image_active)
+                    {
+
+                        vr_session_reset_image_anchor();
+                    }
                     anchor_flat_perspective_view_to_head();
                 }
 
@@ -1797,7 +1911,7 @@ void vr_ui_render(void)
         }
     }
 
-    if (!g_panel_visible && !ar_sampling_mode && !keyboard_active)
+    if (!g_panel_visible && !ar_sampling_mode && !keyboard_active && !image_active)
     {
 
         const float left_zoom = std::isfinite(input.left.thumbstick_y) ? input.left.thumbstick_y : 0.0f;
@@ -2188,7 +2302,7 @@ void vr_ui_render(void)
     constexpr float kScrollRate = 18.0f;
     const float raw_scroll = active_hand->thumbstick_y;
     const float raw_scroll_magnitude = std::fabs(raw_scroll);
-    const bool scroll_active = !keyboard_active && g_panel_visible && pointer_hit && !g_browser_panel_positioning &&
+    const bool scroll_active = !keyboard_active && !(image_active && browser_page_active) && g_panel_visible && pointer_hit && !g_browser_panel_positioning &&
                                !g_browser_pointer_drag_captured && !g_browser_resolution_dragging &&
                                std::isfinite(raw_scroll) &&
                                raw_scroll_magnitude > kScrollDeadzone;

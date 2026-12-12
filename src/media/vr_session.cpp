@@ -31,6 +31,7 @@
 #include <openxr/openxr_platform.h>
 
 #include "media/vr_preview.h"
+#include "media/manga_scene_renderer.h"
 #include "core/log.h"
 
 #include <algorithm>
@@ -193,6 +194,10 @@ namespace
     float g_flat_perspective_world_orientation[4] = {0.0f, 0.0f, 0.0f, 1.0f};
 
     bool g_flat_perspective_world_locked = false;
+    float g_image_world_orientation[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    bool g_image_world_orientation_locked = false;
+    float g_image_world_position[3] = {};
+    bool g_image_world_position_locked = false;
 
     constexpr const char* kValveFrameInteractionExtension = "XR_VALVE_frame_controller_interaction";
 
@@ -200,6 +205,7 @@ namespace
     XrAction g_aim_action = XR_NULL_HANDLE;
     XrAction g_trigger_action = XR_NULL_HANDLE;
     XrAction g_select_action = XR_NULL_HANDLE;
+    XrAction g_thumbstick_x_action = XR_NULL_HANDLE;
     XrAction g_thumbstick_y_action = XR_NULL_HANDLE;
     XrAction g_toggle_left_action = XR_NULL_HANDLE;
     XrAction g_toggle_right_action = XR_NULL_HANDLE;
@@ -622,6 +628,7 @@ namespace
         g_aim_action = XR_NULL_HANDLE;
         g_trigger_action = XR_NULL_HANDLE;
         g_select_action = XR_NULL_HANDLE;
+        g_thumbstick_x_action = XR_NULL_HANDLE;
         g_thumbstick_y_action = XR_NULL_HANDLE;
         g_toggle_left_action = XR_NULL_HANDLE;
         g_toggle_right_action = XR_NULL_HANDLE;
@@ -651,6 +658,8 @@ namespace
         g_head_position[0] = g_head_position[1] = g_head_position[2] = 0.0f;
         g_head_orientation[0] = g_head_orientation[1] = g_head_orientation[2] = 0.0f;
         g_head_orientation[3] = 1.0f;
+        g_image_world_orientation_locked = false;
+        g_image_world_position_locked = false;
 
         if (g_space != XR_NULL_HANDLE)
         {
@@ -774,6 +783,8 @@ namespace
             add_binding(frame, g_trigger_action, "/user/hand/right/input/trigger/value");
             add_binding(frame, g_select_action, "/user/hand/left/input/trigger/click");
             add_binding(frame, g_select_action, "/user/hand/right/input/trigger/click");
+            add_binding(frame, g_thumbstick_x_action, "/user/hand/left/input/thumbstick/x");
+            add_binding(frame, g_thumbstick_x_action, "/user/hand/right/input/thumbstick/x");
             add_binding(frame, g_thumbstick_y_action, "/user/hand/left/input/thumbstick/y");
             add_binding(frame, g_thumbstick_y_action, "/user/hand/right/input/thumbstick/y");
             add_binding(frame, g_toggle_left_action, "/user/hand/left/input/dpad_right/click");
@@ -790,6 +801,8 @@ namespace
         add_binding(oculus, g_trigger_action, "/user/hand/right/input/trigger/value");
         add_binding(oculus, g_select_action, "/user/hand/left/input/trigger/click");
         add_binding(oculus, g_select_action, "/user/hand/right/input/trigger/click");
+        add_binding(oculus, g_thumbstick_x_action, "/user/hand/left/input/thumbstick/x");
+        add_binding(oculus, g_thumbstick_x_action, "/user/hand/right/input/thumbstick/x");
         add_binding(oculus, g_thumbstick_y_action, "/user/hand/left/input/thumbstick/y");
         add_binding(oculus, g_thumbstick_y_action, "/user/hand/right/input/thumbstick/y");
         add_binding(oculus, g_toggle_left_action, "/user/hand/left/input/y/click");
@@ -806,6 +819,8 @@ namespace
             add_binding(generic, g_aim_action, "/user/hand/right/input/aim/pose");
             add_binding(generic, g_trigger_action, "/user/hand/left/input/trigger/value");
             add_binding(generic, g_trigger_action, "/user/hand/right/input/trigger/value");
+            add_binding(generic, g_thumbstick_x_action, "/user/hand/left/input/thumbstick/x");
+            add_binding(generic, g_thumbstick_x_action, "/user/hand/right/input/thumbstick/x");
             add_binding(generic, g_thumbstick_y_action, "/user/hand/left/input/thumbstick/y");
             add_binding(generic, g_thumbstick_y_action, "/user/hand/right/input/thumbstick/y");
             add_binding(generic, g_toggle_left_action, "/user/hand/left/input/secondary/click");
@@ -849,6 +864,8 @@ namespace
                         hand_paths, 2, &g_trigger_action) ||
             !create_action("select_click", "Controller Select Click", XR_ACTION_TYPE_BOOLEAN_INPUT,
                         hand_paths, 2, &g_select_action) ||
+            !create_action("thumbstick_x", "Thumbstick Horizontal", XR_ACTION_TYPE_FLOAT_INPUT,
+                        hand_paths, 2, &g_thumbstick_x_action) ||
             !create_action("thumbstick_y", "Thumbstick Vertical", XR_ACTION_TYPE_FLOAT_INPUT,
                         hand_paths, 2, &g_thumbstick_y_action) ||
             !create_action("toggle_left", "Toggle VR Panel Left", XR_ACTION_TYPE_BOOLEAN_INPUT,
@@ -889,7 +906,7 @@ namespace
         }
 
         g_controller_actions_ready = true;
-        app_log("openxr", "Controller actions ready: aim pose, trigger click, thumbstick Y, left d-pad-right/right B panel toggles, left d-pad-down/right A playback toggle");
+        app_log("openxr", "Controller actions ready: aim pose, trigger click, thumbstick X/Y, left d-pad-right/right B panel toggles, left d-pad-down/right A playback toggle");
         return true;
     }
 
@@ -1047,10 +1064,14 @@ namespace
                                   input.trigger_value >= trigger_threshold) ||
                                  (select_active && select_down);
             g_previous_trigger_down[hand] = input.trigger_down;
-            bool stick_active = false;
+            bool stick_x_active = false;
+            get_float_action_state(g_thumbstick_x_action, g_hand_paths[hand],
+                                &stick_x_active, &input.thumbstick_x);
+            bool stick_y_active = false;
             get_float_action_state(g_thumbstick_y_action, g_hand_paths[hand],
-                                &stick_active, &input.thumbstick_y);
-            (void)stick_active;
+                                &stick_y_active, &input.thumbstick_y);
+            (void)stick_x_active;
+            (void)stick_y_active;
 
             XrActionStateGetInfo pose_get_info{XR_TYPE_ACTION_STATE_GET_INFO};
             pose_get_info.action = g_aim_action;
@@ -1089,12 +1110,12 @@ namespace
             now - g_last_input_log >= std::chrono::seconds(2))
         {
 
-            app_log("openxr", "Controller raw: L[pose=%d trig=%.2f down=%d stickY=%.2f dpadRight=%d dpadDown=%d] R[pose=%d trig=%.2f down=%d stickY=%.2f B=%d A=%d]",
+            app_log("openxr", "Controller raw: L[pose=%d trig=%.2f down=%d stickX=%.2f stickY=%.2f dpadRight=%d dpadDown=%d] R[pose=%d trig=%.2f down=%d stickX=%.2f stickY=%.2f B=%d A=%d]",
                     next.left.aim_pose_valid ? 1 : 0, next.left.trigger_value,
-                    next.left.trigger_down ? 1 : 0, next.left.thumbstick_y,
+                    next.left.trigger_down ? 1 : 0, next.left.thumbstick_x, next.left.thumbstick_y,
                     next.left_toggle_down ? 1 : 0, pause_left_down ? 1 : 0,
                     next.right.aim_pose_valid ? 1 : 0, next.right.trigger_value,
-                    next.right.trigger_down ? 1 : 0, next.right.thumbstick_y,
+                    next.right.trigger_down ? 1 : 0, next.right.thumbstick_x, next.right.thumbstick_y,
                     next.right_toggle_down ? 1 : 0, pause_right_down ? 1 : 0);
             g_last_input_log = now;
         }
@@ -1330,6 +1351,7 @@ namespace
             g_aim_action = XR_NULL_HANDLE;
             g_trigger_action = XR_NULL_HANDLE;
             g_select_action = XR_NULL_HANDLE;
+            g_thumbstick_x_action = XR_NULL_HANDLE;
             g_thumbstick_y_action = XR_NULL_HANDLE;
             g_toggle_left_action = XR_NULL_HANDLE;
             g_toggle_right_action = XR_NULL_HANDLE;
@@ -1602,7 +1624,8 @@ namespace
                     const unsigned int source_texture,
                     const int source_width,
                     const int source_height,
-                    const VideoFormat& format)
+                    const VideoFormat& format,
+                    bool image_source)
     {
 
         EyeSwapchain& eye = g_eyes[eye_index];
@@ -1675,16 +1698,97 @@ namespace
             view.pose.orientation.w
         };
 
+        if (image_source && !g_image_world_orientation_locked)
+        {
+
+            float length_squared = 0.0f;
+            for (int i = 0; i < 4; ++i)
+            {
+
+                length_squared += orientation[i] * orientation[i];
+            }
+            if (length_squared > 0.000001f)
+            {
+
+                const float inverse_length = 1.0f / std::sqrt(length_squared);
+                for (int i = 0; i < 4; ++i)
+                {
+
+                    g_image_world_orientation[i] = orientation[i] * inverse_length;
+                }
+                g_image_world_orientation_locked = true;
+            }
+        }
+        else if (!image_source)
+        {
+
+            g_image_world_orientation_locked = false;
+            g_image_world_position_locked = false;
+        }
+
+        const float* flat_world_orientation = image_source
+            ? g_image_world_orientation
+            : g_flat_perspective_world_orientation;
+        const bool flat_world_locked = image_source
+            ? g_image_world_orientation_locked
+            : (g_flat_perspective_world_locked && format.projection == VrProjection::Perspective);
+
+        if (image_source && !g_image_world_position_locked && g_head_pose_valid)
+        {
+
+            for (int i = 0; i < 3; ++i)
+            {
+
+                g_image_world_position[i] = g_head_position[i];
+            }
+            g_image_world_position_locked = true;
+        }
+
         const bool gpu_timing_started = begin_eye_gpu_timing(eye_index);
-        const bool rendered = vr_preview_render_openxr_eye(
-            source_texture, source_width, source_height, g_framebuffer,
-            eye.width, eye.height, static_cast<int>(eye_index), format,
-            std::tan(view.fov.angleLeft), std::tan(view.fov.angleRight),
-            std::tan(view.fov.angleDown), std::tan(view.fov.angleUp), orientation,
-            g_flat_perspective_world_orientation, g_flat_perspective_world_locked &&
-                format.projection == VrProjection::Perspective,
-            g_alpha_blend_enabled,
-            g_video_view_yaw, g_video_view_pitch, g_video_view_fov);
+        bool rendered = false;
+        if (image_source && g_image_world_position_locked &&
+            g_image_world_orientation_locked)
+        {
+
+            const float eye_position[3] = {
+                view.pose.position.x, view.pose.position.y, view.pose.position.z
+            };
+            const float tan_left = std::tan(view.fov.angleLeft);
+            const float tan_right = std::tan(view.fov.angleRight);
+            const float tan_down = std::tan(view.fov.angleDown);
+            const float tan_up = std::tan(view.fov.angleUp);
+            if (manga_scene_renderer_is_enabled())
+            {
+
+                rendered = manga_scene_renderer_render_openxr_eye(
+                    eye.width, eye.height, eye_position, orientation,
+                    g_image_world_position, g_image_world_orientation,
+                    tan_left, tan_right, tan_down, tan_up,
+                    g_alpha_blend_enabled);
+            }
+            if (!rendered)
+            {
+
+                rendered = manga_scene_renderer_render_flat_openxr_eye(
+                    source_texture, source_width, source_height,
+                    eye.width, eye.height, eye_position, orientation,
+                    g_image_world_position, g_image_world_orientation,
+                    tan_left, tan_right, tan_down, tan_up,
+                    g_alpha_blend_enabled);
+            }
+        }
+        if (!rendered)
+        {
+
+            rendered = vr_preview_render_openxr_eye(
+                source_texture, source_width, source_height, g_framebuffer,
+                eye.width, eye.height, static_cast<int>(eye_index), format,
+                std::tan(view.fov.angleLeft), std::tan(view.fov.angleRight),
+                std::tan(view.fov.angleDown), std::tan(view.fov.angleUp), orientation,
+                flat_world_orientation, flat_world_locked,
+                g_alpha_blend_enabled,
+                g_video_view_yaw, g_video_view_pitch, g_video_view_fov);
+        }
         end_eye_gpu_timing(eye_index, gpu_timing_started);
 
         XrSwapchainImageReleaseInfo release_info{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
@@ -2230,6 +2334,13 @@ void vr_session_set_video_view(float yaw_degrees, float pitch_degrees, float cam
     g_video_view_fov = std::clamp(camera_fov_degrees, 35.0f, 120.0f);
 }
 
+void vr_session_reset_image_anchor(void)
+{
+
+    g_image_world_orientation_locked = false;
+    g_image_world_position_locked = false;
+}
+
 void vr_session_set_flat_perspective_world_orientation(const float orientation_xyzw[4], bool enabled)
 {
 
@@ -2237,6 +2348,8 @@ void vr_session_set_flat_perspective_world_orientation(const float orientation_x
     {
 
         g_flat_perspective_world_locked = false;
+        g_image_world_orientation_locked = false;
+        g_image_world_position_locked = false;
         return;
     }
 
@@ -2249,6 +2362,8 @@ void vr_session_set_flat_perspective_world_orientation(const float orientation_x
         {
 
             g_flat_perspective_world_locked = false;
+            g_image_world_orientation_locked = false;
+            g_image_world_position_locked = false;
             return;
         }
         length_squared += orientation_xyzw[i] * orientation_xyzw[i];
@@ -2257,6 +2372,8 @@ void vr_session_set_flat_perspective_world_orientation(const float orientation_x
     {
 
         g_flat_perspective_world_locked = false;
+        g_image_world_orientation_locked = false;
+        g_image_world_position_locked = false;
 
         return;
     }
@@ -2269,6 +2386,22 @@ void vr_session_set_flat_perspective_world_orientation(const float orientation_x
     }
 
     g_flat_perspective_world_locked = true;
+    for (int i = 0; i < 4; ++i)
+    {
+
+        g_image_world_orientation[i] = g_flat_perspective_world_orientation[i];
+    }
+    g_image_world_orientation_locked = true;
+    if (!g_image_world_position_locked && g_head_pose_valid)
+    {
+
+        for (int i = 0; i < 3; ++i)
+        {
+
+            g_image_world_position[i] = g_head_position[i];
+        }
+        g_image_world_position_locked = true;
+    }
 }
 
 void vr_session_set_panel(bool visible, const float position[3], const float orientation_xyzw[4],
@@ -2320,7 +2453,8 @@ void vr_session_set_keyboard(bool visible, const float position[3], const float 
 void vr_session_render_frame(unsigned int source_texture,
                              int source_width,
                              int source_height,
-                             const VideoFormat& format)
+                             const VideoFormat& format,
+                             bool image_source)
 {
 
     if (g_instance == XR_NULL_HANDLE)
@@ -2424,7 +2558,7 @@ void vr_session_render_frame(unsigned int source_texture,
 
                 const auto eye_cpu_start = std::chrono::steady_clock::now();
                 const bool eye_rendered = render_eye(eye_index, views[eye_index], source_texture,
-                                                     source_width, source_height, format);
+                                                     source_width, source_height, format, image_source);
                 g_eye_cpu_stats[eye_index].add(std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - eye_cpu_start).count());
                 if (!eye_rendered)
@@ -2620,7 +2754,7 @@ float vr_session_get_panel_scale(void)
     return 1.0f;
 }
 
-void vr_session_render_frame(unsigned int, int, int, const VideoFormat&)
+void vr_session_render_frame(unsigned int, int, int, const VideoFormat&, bool)
 {
 }
 

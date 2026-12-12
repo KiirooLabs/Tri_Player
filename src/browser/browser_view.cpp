@@ -2,7 +2,8 @@
  * Tri_Player - Embedded browser user interface.
  *
  * Draws and manages the Browser panel, including navigation, address entry,
- * page input, bookmarks, fullscreen behavior, and desktop/VR presentation.
+ * page input, bookmarks, advisory manga-image inspection, original-image caching,
+ * fullscreen behavior, and desktop/VR presentation.
  * Connects the UI to Chrome, CDP, frame capture, and the in-app VR keyboard.
  *
  * Notes:
@@ -12,8 +13,11 @@
  * - On the VR surface, browser toolbar text, button hit areas, spacing, and padding follow
  *   the logical panel scale so the controls remain proportionate as the panel grows.
  * - Toolbar scaling is presentation-only and does not increase the OpenXR framebuffer resolution.
+ * - Original manga response bytes are cached in application data; opening them hands a saved
+ *   path to the independent image viewer on the UI thread.
  */
 #include "browser/browser_view.h"
+#include "ai/depth_inference.h"
 #include "browser/vr_keyboard_layout.h"
 
 #include "browser/chrome_launcher.h"
@@ -21,6 +25,8 @@
 #include "browser/browser_capture.h"
 #include "net/buttplug_server.h"
 #include "core/log.h"
+#include "media/image_viewer.h"
+#include "media/manga_scene_renderer.h"
 #include "imgui_internal.h"
 
 #include <algorithm>
@@ -28,6 +34,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstddef>
 #include <cstdio>
 #include <cctype>
 #include <cstring>
@@ -49,12 +56,45 @@ namespace
 
     std::mutex g_view_mutex;
     std::atomic<bool> g_browser_open{false};
+    std::atomic<bool> g_browser_panel_visible{false};
     std::atomic<bool> g_page_input_focus{false};
     std::atomic<bool> g_page_fullscreen{false};
     std::atomic<bool> g_screencast_requested{false};
     bool g_vr_capture_window_resize_active = false;
     std::atomic<std::uint64_t> g_focused_editable_query_sequence{0};
     std::mutex g_focused_editable_query_mutex;
+
+    std::mutex g_manga_inspection_mutex;
+    bool g_manga_inspection_in_progress = false;
+    bool g_manga_inspection_has_result = false;
+    CdpPageImageInspection g_manga_inspection_result;
+
+    std::mutex g_manga_capture_mutex;
+    bool g_manga_capture_in_progress = false;
+    bool g_manga_capture_has_result = false;
+    std::string g_manga_capture_mime_type;
+    std::string g_manga_capture_error;
+    std::size_t g_manga_capture_byte_count = 0;
+    std::filesystem::path g_manga_capture_saved_path;
+    std::uint64_t g_manga_capture_generation = 0;
+    std::string g_manga_last_auto_inspected_url;
+    std::string g_manga_last_auto_captured_url;
+    std::string g_manga_last_no_candidate_logged_url;
+    bool g_manga_open_capture_when_saved = false;
+    bool g_manga_browser_auto_view_enabled = false;
+    bool g_manga_focus_emulation_enabled = false;
+    std::string g_manga_inspection_retry_url;
+    unsigned int g_manga_inspection_retry_attempts = 0;
+    std::chrono::steady_clock::time_point g_manga_inspection_retry_after{};
+    bool g_manga_panel_reinspection_pending = false;
+    std::chrono::steady_clock::time_point g_manga_panel_reinspection_after{};
+    bool g_manga_page_change_pending = false;
+    bool g_manga_page_waiting_for_scene = false;
+    std::string g_manga_page_wait_previous_url;
+    std::string g_manga_page_wait_previous_image_url;
+    std::chrono::steady_clock::time_point g_manga_page_wait_started{};
+    std::filesystem::path g_manga_browser_display_image_path;
+    std::atomic<bool> g_manga_depth_shutdown_pending{false};
 
     bool g_focused_editable_query_ready = false;
 
@@ -630,6 +670,916 @@ namespace
                 : "VR keyboard ready for a webpage text field."));
     }
 
+    std::string manga_cache_safe_component(const std::string& value,
+                                           const std::string& fallback)
+    {
+
+        std::string result;
+        result.reserve(std::min<std::size_t>(value.size(), 64));
+        for (unsigned char character : value)
+        {
+
+            if (std::isalnum(character) || character == '-' || character == '_')
+            {
+
+                if (result.size() < 64)
+                    result.push_back(static_cast<char>(character));
+            }
+            else if (!result.empty() && result.back() != '_' && result.size() < 64)
+            {
+
+                result.push_back('_');
+            }
+        }
+
+        while (!result.empty() && result.back() == '_')
+            result.pop_back();
+        return result.empty() ? fallback : result;
+    }
+
+    std::filesystem::path manga_image_cache_root(void)
+    {
+
+        std::filesystem::path base_directory;
+        wchar_t local_app_data[32768] = {};
+        const DWORD local_app_data_length = GetEnvironmentVariableW(
+            L"LOCALAPPDATA", local_app_data, static_cast<DWORD>(std::size(local_app_data)));
+        if (local_app_data_length > 0 && local_app_data_length < std::size(local_app_data))
+        {
+
+            base_directory = local_app_data;
+        }
+        else
+        {
+
+            std::error_code directory_error;
+            base_directory = std::filesystem::temp_directory_path(directory_error);
+            if (directory_error)
+            {
+
+                directory_error.clear();
+                base_directory = std::filesystem::current_path(directory_error);
+                if (directory_error)
+                    base_directory = L".";
+            }
+        }
+
+        return base_directory / L"Tri_Player" / L"MangaCache";
+    }
+
+    std::filesystem::path manga_image_cache_path(const std::string& image_url,
+                                                 const std::string& mime_type)
+    {
+
+        const std::size_t scheme_end = image_url.find("://");
+        const std::size_t authority_start = scheme_end == std::string::npos
+            ? 0 : scheme_end + 3;
+        const std::size_t authority_end = image_url.find_first_of("/:?#", authority_start);
+        std::string host;
+        if (scheme_end != std::string::npos)
+        {
+
+            host = image_url.substr(authority_start,
+                authority_end == std::string::npos
+                    ? std::string::npos : authority_end - authority_start);
+        }
+        const std::size_t host_label_end = host.find('.');
+        if (host_label_end != std::string::npos && host_label_end > 1 &&
+            (host[0] == 'i' || host[0] == 't') &&
+            std::all_of(host.begin() + 1, host.begin() + static_cast<std::ptrdiff_t>(host_label_end),
+                [](unsigned char character) { return std::isdigit(character) != 0; }))
+        {
+
+            host.erase(0, host_label_end + 1);
+        }
+        host = manga_cache_safe_component(host, "page_source");
+
+        const std::size_t path_start = scheme_end == std::string::npos
+            ? std::string::npos : image_url.find('/', authority_start);
+        const std::size_t path_end = path_start == std::string::npos
+            ? std::string::npos : image_url.find_first_of("?#", path_start);
+        const std::string url_path = path_start == std::string::npos
+            ? std::string{} : image_url.substr(path_start,
+                path_end == std::string::npos ? std::string::npos : path_end - path_start);
+        const std::size_t last_slash = url_path.find_last_of('/');
+        const std::string basename = last_slash == std::string::npos
+            ? std::string{} : url_path.substr(last_slash + 1);
+        const std::size_t extension_start = basename.find_last_of('.');
+        std::string extension = extension_start == std::string::npos
+            ? std::string{} : basename.substr(extension_start);
+        std::transform(extension.begin(), extension.end(), extension.begin(),
+            [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+
+        const char* supported_extensions[] = {
+            ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".avif", ".heic", ".ico"
+        };
+        bool supported_extension = false;
+        for (const char* supported : supported_extensions)
+        {
+
+            if (extension == supported)
+            {
+
+                supported_extension = true;
+                break;
+            }
+        }
+
+        std::string normalized_mime = mime_type;
+        const std::size_t mime_parameters = normalized_mime.find(';');
+        if (mime_parameters != std::string::npos)
+            normalized_mime.resize(mime_parameters);
+        std::transform(normalized_mime.begin(), normalized_mime.end(), normalized_mime.begin(),
+            [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+
+        std::string mime_extension;
+        if (normalized_mime == "image/jpeg" || normalized_mime == "image/jpg") mime_extension = ".jpg";
+        else if (normalized_mime == "image/png") mime_extension = ".png";
+        else if (normalized_mime == "image/webp") mime_extension = ".webp";
+        else if (normalized_mime == "image/gif") mime_extension = ".gif";
+        else if (normalized_mime == "image/bmp") mime_extension = ".bmp";
+        else if (normalized_mime == "image/tiff") mime_extension = ".tif";
+        else if (normalized_mime == "image/avif") mime_extension = ".avif";
+        else if (normalized_mime == "image/heic") mime_extension = ".heic";
+
+        if (!mime_extension.empty())
+        {
+
+            extension = mime_extension;
+        }
+        else if (!supported_extension)
+        {
+
+            extension = ".img";
+        }
+
+        std::string image_stem = extension_start == std::string::npos
+            ? std::string{"image"} : basename.substr(0, extension_start);
+        image_stem = manga_cache_safe_component(image_stem, "image");
+        const bool numeric_stem = !image_stem.empty() &&
+            std::all_of(image_stem.begin(), image_stem.end(),
+                [](unsigned char character) { return std::isdigit(character) != 0; });
+        if (numeric_stem && image_stem.size() < 8)
+        {
+
+            image_stem.insert(0, 8 - image_stem.size(), '0');
+        }
+
+        std::string group;
+        if (last_slash != std::string::npos && last_slash > 0)
+        {
+
+            const std::size_t previous_slash = url_path.find_last_of('/', last_slash - 1);
+            group = url_path.substr(previous_slash == std::string::npos
+                    ? 0 : previous_slash + 1,
+                last_slash - (previous_slash == std::string::npos
+                    ? 0 : previous_slash + 1));
+        }
+        group = manga_cache_safe_component(group, "uncategorized");
+
+        std::uint64_t hash = 14695981039346656037ull;
+        for (unsigned char character : image_url)
+        {
+
+            hash ^= character;
+            hash *= 1099511628211ull;
+        }
+        std::ostringstream hash_text;
+        hash_text << std::hex << std::setw(16) << std::setfill('0') << hash;
+
+        return manga_image_cache_root() / host / group /
+            (image_stem + "_" + hash_text.str() + extension);
+    }
+
+    std::filesystem::path find_manga_image_cache(const std::string& image_url)
+    {
+
+        const std::filesystem::path preferred_path = manga_image_cache_path(image_url, {});
+        std::error_code error;
+        if (std::filesystem::is_regular_file(preferred_path, error) && !error)
+        {
+
+            const std::uintmax_t size = std::filesystem::file_size(preferred_path, error);
+            if (!error && size > 0)
+                return preferred_path;
+        }
+
+        const std::string filename_stem = preferred_path.stem().string();
+        const char* extensions[] = {
+            ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".avif", ".heic", ".ico", ".img"
+        };
+        for (const char* extension : extensions)
+        {
+
+            const std::filesystem::path candidate = preferred_path.parent_path() /
+                (filename_stem + extension);
+            error.clear();
+            if (std::filesystem::is_regular_file(candidate, error) && !error)
+            {
+
+                const std::uintmax_t size = std::filesystem::file_size(candidate, error);
+                if (!error && size > 0)
+                    return candidate;
+            }
+        }
+
+        return {};
+    }
+
+    bool save_manga_image_to_cache(const CdpPageImageCapture& capture,
+                                   std::filesystem::path& saved_path,
+                                   std::string& error_message)
+    {
+
+        if (capture.bytes.empty())
+        {
+
+            error_message = "Chrome returned an empty image response.";
+            return false;
+        }
+
+        const std::filesystem::path target_path =
+            manga_image_cache_path(capture.image_url, capture.mime_type);
+        std::error_code filesystem_error;
+        std::filesystem::create_directories(target_path.parent_path(), filesystem_error);
+        if (filesystem_error)
+        {
+
+            error_message = "Could not create the manga image cache directory: " +
+                filesystem_error.message();
+            return false;
+        }
+
+        if (std::filesystem::is_regular_file(target_path, filesystem_error) && !filesystem_error)
+        {
+
+            const std::uintmax_t existing_size = std::filesystem::file_size(target_path, filesystem_error);
+            if (!filesystem_error && existing_size == capture.bytes.size())
+            {
+
+                saved_path = target_path;
+                return true;
+            }
+        }
+
+        std::filesystem::path temporary_path = target_path;
+        temporary_path += L".tmp";
+        {
+
+            std::ofstream output(temporary_path, std::ios::binary | std::ios::trunc);
+            if (!output)
+            {
+
+                error_message = "Could not open a temporary file in the manga image cache.";
+                return false;
+            }
+
+            output.write(reinterpret_cast<const char*>(capture.bytes.data()),
+                         static_cast<std::streamsize>(capture.bytes.size()));
+            output.flush();
+            if (!output)
+            {
+
+                output.close();
+                std::error_code cleanup_error;
+                std::filesystem::remove(temporary_path, cleanup_error);
+                error_message = "Writing the original image to the cache failed.";
+                return false;
+            }
+        }
+
+        filesystem_error.clear();
+        if (std::filesystem::exists(target_path, filesystem_error) && !filesystem_error)
+        {
+
+            std::filesystem::remove(target_path, filesystem_error);
+        }
+        if (!filesystem_error)
+        {
+
+            std::filesystem::rename(temporary_path, target_path, filesystem_error);
+        }
+        if (filesystem_error)
+        {
+
+            std::error_code cleanup_error;
+            std::filesystem::remove(temporary_path, cleanup_error);
+            error_message = "Could not finalize the cached manga image: " +
+                filesystem_error.message();
+            return false;
+        }
+
+        saved_path = target_path;
+        return true;
+    }
+
+    void start_manga_page_inspection(void)
+    {
+
+        const std::string inspection_page_url = current_url_copy();
+        {
+
+            std::lock_guard<std::mutex> lock(g_manga_inspection_mutex);
+            if (g_manga_inspection_in_progress)
+            {
+
+                return;
+            }
+            g_manga_inspection_in_progress = true;
+            g_manga_inspection_has_result = false;
+            g_manga_inspection_result = {};
+        }
+        {
+
+            std::lock_guard<std::mutex> lock(g_manga_capture_mutex);
+            ++g_manga_capture_generation;
+            g_manga_capture_in_progress = false;
+            g_manga_capture_has_result = false;
+            g_manga_capture_mime_type.clear();
+            g_manga_capture_error.clear();
+            g_manga_capture_byte_count = 0;
+            g_manga_capture_saved_path.clear();
+        }
+
+        if (!cdp_client_inspect_page_images([](const CdpPageImageInspection& inspection)
+            {
+
+                std::lock_guard<std::mutex> lock(g_manga_inspection_mutex);
+                g_manga_inspection_result = inspection;
+                g_manga_inspection_has_result = true;
+                g_manga_inspection_in_progress = false;
+            }))
+        {
+
+            {
+
+                std::lock_guard<std::mutex> lock(g_manga_inspection_mutex);
+                g_manga_inspection_in_progress = false;
+                g_manga_inspection_has_result = true;
+                g_manga_inspection_result.page_url = inspection_page_url;
+                g_manga_inspection_result.error = "The browser is not ready or an inspection is already running.";
+            }
+            set_local_status("Could not inspect webpage images. Wait for the page to finish loading, then retry.");
+        }
+    }
+
+    void start_manga_original_image_capture(const std::string& image_url,
+                                            std::size_t dom_index)
+    {
+
+        const std::filesystem::path cached_path = find_manga_image_cache(image_url);
+        if (!cached_path.empty())
+        {
+
+            std::error_code file_error;
+            const std::uintmax_t cached_size = std::filesystem::file_size(cached_path, file_error);
+            if (!file_error && cached_size > 0)
+            {
+
+                {
+
+                    std::lock_guard<std::mutex> lock(g_manga_capture_mutex);
+                    if (g_manga_capture_in_progress)
+                        return;
+
+                    ++g_manga_capture_generation;
+                    g_manga_capture_in_progress = false;
+                    g_manga_capture_has_result = true;
+                    const std::string cached_extension = cached_path.extension().string();
+                    g_manga_capture_mime_type = cached_extension == ".webp" ? "image/webp" :
+                        (cached_extension == ".jpg" || cached_extension == ".jpeg") ? "image/jpeg" :
+                        cached_extension == ".png" ? "image/png" :
+                        cached_extension == ".gif" ? "image/gif" :
+                        cached_extension == ".bmp" ? "image/bmp" :
+                        cached_extension == ".tif" || cached_extension == ".tiff" ? "image/tiff" :
+                        cached_extension == ".avif" ? "image/avif" :
+                        cached_extension == ".heic" ? "image/heic" : "cached image";
+                    g_manga_capture_error.clear();
+                    g_manga_capture_byte_count = static_cast<std::size_t>(cached_size);
+                    g_manga_capture_saved_path = cached_path;
+                }
+                app_log("browser-image-capture", "Reusing cached original image path=%s bytes=%zu",
+                        wide_to_utf8(cached_path.wstring()).c_str(), static_cast<std::size_t>(cached_size));
+                set_local_status("This original manga image is already saved in the local cache.");
+                return;
+            }
+        }
+
+        std::uint64_t capture_generation = 0;
+        {
+
+            std::lock_guard<std::mutex> lock(g_manga_capture_mutex);
+            if (g_manga_capture_in_progress)
+            {
+
+                return;
+            }
+            capture_generation = ++g_manga_capture_generation;
+            g_manga_capture_in_progress = true;
+            g_manga_capture_has_result = false;
+            g_manga_capture_mime_type.clear();
+            g_manga_capture_error.clear();
+            g_manga_capture_byte_count = 0;
+            g_manga_capture_saved_path.clear();
+        }
+
+        if (!cdp_client_capture_page_image(image_url, dom_index,
+            [capture_generation](const CdpPageImageCapture& capture)
+            {
+
+                std::filesystem::path saved_path;
+                std::string error_message = capture.error;
+                bool saved = false;
+                if (error_message.empty())
+                {
+
+                    saved = save_manga_image_to_cache(capture, saved_path, error_message);
+                }
+
+                {
+
+                    std::lock_guard<std::mutex> lock(g_manga_capture_mutex);
+                    if (capture_generation != g_manga_capture_generation)
+                    {
+
+                        return;
+                    }
+                    g_manga_capture_in_progress = false;
+                    g_manga_capture_has_result = true;
+                    g_manga_capture_mime_type = capture.mime_type;
+                    g_manga_capture_error = error_message;
+                    g_manga_capture_byte_count = saved
+                        ? capture.bytes.size() : 0;
+                    g_manga_capture_saved_path = saved ? saved_path : std::filesystem::path{};
+                }
+
+                if (saved)
+                {
+
+                    app_log("browser-image-capture", "Saved original image to cache path=%s mime=%s bytes=%zu",
+                            wide_to_utf8(saved_path.wstring()).c_str(), capture.mime_type.c_str(),
+                            capture.bytes.size());
+                    set_local_status("Original manga image saved to the local cache.");
+                }
+                else
+                {
+
+                    app_log("browser-image-capture", "Could not save extracted image url=%s reason=%s",
+                            capture.image_url.c_str(), error_message.c_str());
+                    set_local_status("The original image was extracted but could not be saved to the local cache.");
+                }
+            }))
+        {
+
+            {
+
+                std::lock_guard<std::mutex> lock(g_manga_capture_mutex);
+                if (capture_generation != g_manga_capture_generation)
+                {
+
+                    return;
+                }
+                g_manga_capture_in_progress = false;
+                g_manga_capture_has_result = true;
+                g_manga_capture_error =
+                    "The original response is not available yet. Wait for the image to finish loading, then inspect and retry.";
+                g_manga_capture_saved_path.clear();
+            }
+            set_local_status("Could not retrieve the original image bytes. Wait for the image to finish loading, then retry.");
+        }
+    }
+
+    bool is_internal_browser_url(const std::string& url)
+    {
+
+        return url.empty() || url == "about:blank" ||
+            url.rfind("chrome://", 0) == 0 || url.rfind("edge://", 0) == 0;
+    }
+
+    void set_manga_reader_focus_emulation(bool enabled, bool force = false)
+    {
+
+        if ((!force && g_manga_focus_emulation_enabled == enabled) || !cdp_client_is_page_ready())
+            return;
+
+        if (cdp_client_set_focus_emulation_enabled(enabled))
+        {
+
+            g_manga_focus_emulation_enabled = enabled;
+            app_log("browser-manga-control", "Hidden manga reader page focus emulation %s without bringing Chrome to the foreground",
+                    enabled ? "enabled" : "disabled");
+        }
+    }
+
+    bool manga_inspection_has_accepted_selection(const CdpPageImageInspection& inspection,
+                                                  const std::string& page_url)
+    {
+
+        if (inspection.page_url != page_url || inspection.selected_index < 0 ||
+            static_cast<std::size_t>(inspection.selected_index) >= inspection.candidates.size())
+        {
+
+            return false;
+        }
+
+        const CdpPageImageCandidate& selected =
+            inspection.candidates[static_cast<std::size_t>(inspection.selected_index)];
+        return selected.accepted && selected.complete && selected.natural_width > 1 &&
+            selected.natural_height > 1 && !selected.selected_src.empty();
+    }
+
+    void clear_manga_page_change_wait(const char* reason)
+    {
+
+        if (!g_manga_page_change_pending)
+            return;
+
+        app_log("browser-manga-control", "Manga page-turn lock released: %s",
+                reason ? reason : "unspecified reason");
+        g_manga_page_change_pending = false;
+        g_manga_page_waiting_for_scene = false;
+        g_manga_page_wait_previous_url.clear();
+        g_manga_page_wait_previous_image_url.clear();
+        g_manga_page_wait_started = {};
+    }
+
+    void begin_manga_page_change_wait(void)
+    {
+
+        if (g_manga_page_change_pending)
+            return;
+
+        g_manga_page_change_pending = true;
+        g_manga_page_waiting_for_scene = false;
+        g_manga_page_wait_previous_url = current_url_copy();
+        g_manga_page_wait_previous_image_url.clear();
+        {
+
+            std::lock_guard<std::mutex> lock(g_manga_inspection_mutex);
+            if (g_manga_inspection_has_result &&
+                g_manga_inspection_result.page_url == g_manga_page_wait_previous_url)
+            {
+
+                const int selected_index = g_manga_inspection_result.selected_index;
+                if (selected_index >= 0 && static_cast<std::size_t>(selected_index) <
+                    g_manga_inspection_result.candidates.size())
+                {
+
+                    g_manga_page_wait_previous_image_url =
+                        g_manga_inspection_result.candidates[static_cast<std::size_t>(selected_index)].selected_src;
+                }
+            }
+        }
+        g_manga_page_wait_started = std::chrono::steady_clock::now();
+        app_log("browser-manga-control", "Manga page-turn locked until the current page reaches its 2.5D scene");
+    }
+
+    void mark_manga_page_image_opened(const std::filesystem::path& image_path)
+    {
+
+        g_manga_browser_display_image_path = image_path.lexically_normal();
+        if (!g_manga_page_change_pending)
+            return;
+
+        g_manga_page_waiting_for_scene = true;
+        g_manga_page_wait_started = std::chrono::steady_clock::now();
+        app_log("browser-manga-control", "Captured manga image opened flat; page-turn remains locked until its 2.5D scene is ready");
+    }
+
+    void update_manga_page_change_wait(void)
+    {
+
+        if (!g_manga_page_change_pending)
+            return;
+
+        if (!depth_inference_is_enabled() || !g_manga_browser_auto_view_enabled)
+        {
+
+            clear_manga_page_change_wait("Depth reader was disabled");
+            return;
+        }
+
+        const ImageViewerState& image_state = image_viewer_get_state();
+        const auto now = std::chrono::steady_clock::now();
+        if (g_manga_page_waiting_for_scene)
+        {
+
+            if (image_state.loaded && manga_scene_renderer_is_open_for_source(image_state.path))
+            {
+
+                clear_manga_page_change_wait("current image 2.5D scene is ready");
+                return;
+            }
+
+            const DepthInferenceSnapshot depth_state = depth_inference_get_snapshot();
+            if (image_state.loaded && depth_state.failed && depth_state.input_path == image_state.path)
+            {
+
+                clear_manga_page_change_wait("depth inference failed; retaining the flat image so navigation can recover");
+                return;
+            }
+
+            if (now - g_manga_page_wait_started >= std::chrono::seconds(20) &&
+                image_state.loaded && depth_state.completed &&
+                depth_state.input_path == image_state.path &&
+                !manga_scene_renderer_is_open_for_source(image_state.path))
+            {
+
+                clear_manga_page_change_wait("2.5D scene preparation timed out; retaining the flat image so navigation can recover");
+                return;
+            }
+            return;
+        }
+
+        bool capture_in_progress = false;
+        bool capture_has_error = false;
+        {
+
+            std::lock_guard<std::mutex> lock(g_manga_capture_mutex);
+            capture_in_progress = g_manga_capture_in_progress;
+            capture_has_error = g_manga_capture_has_result && !g_manga_capture_error.empty();
+        }
+        if (capture_in_progress || g_manga_open_capture_when_saved)
+            return;
+
+        if (capture_has_error)
+        {
+
+            clear_manga_page_change_wait("original image capture failed; navigation can be retried");
+            return;
+        }
+
+        const std::string current_url = current_url_copy();
+        bool inspection_ready = false;
+        bool candidate_changed = false;
+        bool current_page_has_candidate = false;
+        {
+
+            std::lock_guard<std::mutex> lock(g_manga_inspection_mutex);
+            inspection_ready = g_manga_inspection_has_result && !g_manga_inspection_in_progress &&
+                g_manga_inspection_result.page_url == current_url;
+            if (inspection_ready)
+            {
+
+                const int selected_index = g_manga_inspection_result.selected_index;
+                if (selected_index >= 0 && static_cast<std::size_t>(selected_index) <
+                    g_manga_inspection_result.candidates.size())
+                {
+
+                    const CdpPageImageCandidate& selected =
+                        g_manga_inspection_result.candidates[static_cast<std::size_t>(selected_index)];
+                    current_page_has_candidate = selected.accepted && !selected.selected_src.empty();
+                    candidate_changed = selected.selected_src != g_manga_page_wait_previous_image_url;
+                }
+            }
+        }
+        if (current_url != g_manga_page_wait_previous_url)
+        {
+
+            if (inspection_ready && !current_page_has_candidate &&
+                g_manga_inspection_retry_attempts >= 12)
+            {
+
+                clear_manga_page_change_wait("the destination page has no loaded manga image after all inspection retries");
+            }
+            return;
+        }
+        if (inspection_ready && candidate_changed)
+            return;
+
+        if (now - g_manga_page_wait_started >= std::chrono::seconds(3))
+        {
+
+            clear_manga_page_change_wait("the browser click did not navigate to another manga image");
+        }
+    }
+
+    void maybe_start_manga_page_inspection(const std::string& current_url)
+    {
+
+        if (!cdp_client_is_page_ready() || is_internal_browser_url(current_url))
+            return;
+
+        const auto now = std::chrono::steady_clock::now();
+        bool inspection_in_progress = false;
+        bool inspection_has_result = false;
+        bool inspection_has_candidate = false;
+        {
+
+            std::lock_guard<std::mutex> lock(g_manga_inspection_mutex);
+            inspection_in_progress = g_manga_inspection_in_progress;
+            inspection_has_result = g_manga_inspection_has_result;
+            if (inspection_has_result)
+            {
+
+                inspection_has_candidate = manga_inspection_has_accepted_selection(
+                    g_manga_inspection_result, current_url);
+            }
+        }
+
+        if (inspection_in_progress)
+            return;
+
+        if (g_manga_panel_reinspection_pending)
+        {
+
+            if (now < g_manga_panel_reinspection_after)
+                return;
+
+            bool capture_in_progress = false;
+            {
+
+                std::lock_guard<std::mutex> lock(g_manga_capture_mutex);
+                capture_in_progress = g_manga_capture_in_progress;
+            }
+            if (capture_in_progress || g_manga_open_capture_when_saved)
+                return;
+
+            g_manga_panel_reinspection_pending = false;
+            g_manga_inspection_retry_url = current_url;
+            g_manga_inspection_retry_attempts = 0;
+            g_manga_inspection_retry_after = now + std::chrono::milliseconds(750);
+            set_manga_reader_focus_emulation(true, true);
+            app_log("browser-manga-control", "Refreshing manga image bounds and page focus after reopening the Browser panel");
+            start_manga_page_inspection();
+            return;
+        }
+
+        if (g_manga_inspection_retry_url != current_url)
+        {
+
+            g_manga_inspection_retry_url = current_url;
+            g_manga_inspection_retry_attempts = 0;
+            g_manga_inspection_retry_after = now + std::chrono::milliseconds(750);
+        }
+
+        if (current_url != g_manga_last_auto_inspected_url)
+        {
+
+            g_manga_last_auto_inspected_url = current_url;
+            g_manga_last_auto_captured_url.clear();
+            g_manga_last_no_candidate_logged_url.clear();
+            g_manga_open_capture_when_saved = false;
+            g_manga_inspection_retry_attempts = 0;
+            g_manga_inspection_retry_after = now + std::chrono::milliseconds(750);
+            app_log("browser-manga-control", "Inspecting manga page and waiting for its primary image: %s",
+                    current_url.c_str());
+            start_manga_page_inspection();
+            return;
+        }
+
+        if (inspection_has_result && inspection_has_candidate)
+        {
+
+            g_manga_inspection_retry_attempts = 0;
+            g_manga_last_no_candidate_logged_url.clear();
+            return;
+        }
+
+        if (g_manga_inspection_retry_attempts >= 12 || now < g_manga_inspection_retry_after)
+            return;
+
+        ++g_manga_inspection_retry_attempts;
+        g_manga_inspection_retry_after = now + std::chrono::milliseconds(750);
+        if (g_manga_inspection_retry_attempts == 1 ||
+            g_manga_inspection_retry_attempts == 4 ||
+            g_manga_inspection_retry_attempts == 8 ||
+            g_manga_inspection_retry_attempts == 12)
+        {
+
+            app_log("browser-manga-detect", "Retrying page image inspection because the primary manga image is not ready yet (attempt %u/12)",
+                    g_manga_inspection_retry_attempts);
+        }
+        start_manga_page_inspection();
+    }
+
+    void update_background_manga_auto_view(void)
+    {
+
+        if (!g_browser_open.load() || !g_manga_browser_auto_view_enabled)
+            return;
+
+        if (!depth_inference_is_enabled())
+        {
+
+            set_manga_reader_focus_emulation(false);
+            g_manga_browser_auto_view_enabled = false;
+            g_manga_last_auto_captured_url.clear();
+            g_manga_open_capture_when_saved = false;
+            clear_manga_page_change_wait("Depth feature was disabled");
+            g_manga_panel_reinspection_pending = false;
+            g_manga_inspection_retry_url.clear();
+            g_manga_inspection_retry_attempts = 0;
+            return;
+        }
+
+        if (!cdp_client_is_page_ready())
+            return;
+
+        set_manga_reader_focus_emulation(true);
+        const std::string current_url = current_url_copy();
+        if (is_internal_browser_url(current_url))
+            return;
+
+        maybe_start_manga_page_inspection(current_url);
+
+        bool inspection_has_result = false;
+        bool inspection_is_running = false;
+        std::string inspection_page_url;
+        std::string selected_image_url;
+        std::size_t selected_dom_index = 0;
+        bool selected_candidate_accepted = false;
+        {
+
+            std::lock_guard<std::mutex> lock(g_manga_inspection_mutex);
+            inspection_has_result = g_manga_inspection_has_result;
+            inspection_is_running = g_manga_inspection_in_progress;
+            if (inspection_has_result)
+            {
+
+                inspection_page_url = g_manga_inspection_result.page_url;
+                const int selected_index = g_manga_inspection_result.selected_index;
+                if (selected_index >= 0 &&
+                    static_cast<std::size_t>(selected_index) < g_manga_inspection_result.candidates.size())
+                {
+
+                    const CdpPageImageCandidate& selected =
+                        g_manga_inspection_result.candidates[static_cast<std::size_t>(selected_index)];
+                    selected_image_url = selected.selected_src;
+                    selected_dom_index = selected.dom_index;
+                    selected_candidate_accepted = selected.accepted;
+                }
+            }
+        }
+
+        if (inspection_has_result && !inspection_is_running &&
+            inspection_page_url == current_url && selected_candidate_accepted &&
+            !selected_image_url.empty() &&
+            g_manga_last_auto_captured_url != current_url &&
+            !g_manga_open_capture_when_saved)
+        {
+
+            g_manga_last_auto_captured_url = current_url;
+            g_manga_open_capture_when_saved = true;
+            begin_manga_page_change_wait();
+            app_log("browser-manga-control", "Automatically capturing the next manga page for the hidden VR reader: %s",
+                    current_url.c_str());
+            start_manga_original_image_capture(selected_image_url, selected_dom_index);
+        }
+
+        if (!g_manga_open_capture_when_saved)
+            return;
+
+        bool capture_in_progress = false;
+        bool capture_has_result = false;
+        std::string capture_error;
+        std::filesystem::path capture_path;
+        {
+
+            std::lock_guard<std::mutex> lock(g_manga_capture_mutex);
+            capture_in_progress = g_manga_capture_in_progress;
+            capture_has_result = g_manga_capture_has_result;
+            if (capture_has_result)
+            {
+
+                capture_error = g_manga_capture_error;
+                capture_path = g_manga_capture_saved_path;
+            }
+        }
+
+        if (capture_in_progress || !capture_has_result)
+            return;
+
+        g_manga_open_capture_when_saved = false;
+        if (capture_error.empty() && !capture_path.empty())
+        {
+
+            if (image_viewer_open(capture_path))
+            {
+
+                app_log("browser-image-capture", "Opened the next captured manga page flat while depth inference runs: '%ls'",
+                        capture_path.c_str());
+                mark_manga_page_image_opened(capture_path);
+            }
+            else
+            {
+
+                set_local_status("The next manga image was captured, but the existing image viewer could not open it.");
+                clear_manga_page_change_wait("next manga image could not be opened");
+            }
+        }
+        else
+        {
+
+            set_local_status(capture_error.empty()
+                ? "The next manga image capture did not produce a saved file."
+                : capture_error);
+            app_log("browser-image-capture", "Background manga page capture failed: %s",
+                    capture_error.c_str());
+            clear_manga_page_change_wait("background manga image capture failed");
+        }
+    }
+
     void start_browser_session(void)
     {
 
@@ -682,6 +1632,27 @@ namespace
 
         std::lock_guard<std::mutex> lock(g_view_mutex);
         return g_current_url;
+    }
+
+    void consume_browser_depth_shutdown_request(void)
+    {
+
+        if (!g_manga_depth_shutdown_pending.exchange(false))
+        {
+
+            return;
+        }
+
+        g_manga_last_auto_inspected_url.clear();
+        g_manga_last_auto_captured_url.clear();
+        g_manga_last_no_candidate_logged_url.clear();
+        g_manga_open_capture_when_saved = false;
+        clear_manga_page_change_wait("Chrome browser connection closed");
+        g_manga_focus_emulation_enabled = false;
+        g_manga_inspection_retry_url.clear();
+        g_manga_inspection_retry_attempts = 0;
+        g_manga_panel_reinspection_pending = false;
+        app_log("depth-inference", "Browser connection closed; master Depth setting remains unchanged and manga auto-view will resume on reconnect");
     }
 
     std::string current_title_copy(void)
@@ -1400,11 +2371,38 @@ namespace
     }
 }
 
+void browser_view_clear_manga_cache(void)
+{
+
+    const std::filesystem::path cache_directory = manga_image_cache_root();
+    std::error_code error;
+    const std::uintmax_t removed_entries = std::filesystem::remove_all(cache_directory, error);
+    if (error)
+    {
+
+        app_log("browser-image-capture", "Could not clear manga image cache path=%s reason=%s",
+                wide_to_utf8(cache_directory.wstring()).c_str(), error.message().c_str());
+        return;
+    }
+
+    app_log("browser-image-capture", "Cleared manga image cache path=%s removed_entries=%llu",
+            wide_to_utf8(cache_directory.wstring()).c_str(),
+            static_cast<unsigned long long>(removed_entries));
+}
+
 void browser_view_open(void)
 {
 
     g_browser_open.store(true);
-    g_page_input_focus.store(false);
+    g_browser_panel_visible.store(true);
+    if (!g_manga_browser_auto_view_enabled)
+        g_page_input_focus.store(false);
+    else
+    {
+
+        g_page_input_focus.store(true);
+        set_manga_reader_focus_emulation(true);
+    }
 
     invalidate_focused_editable_query();
     
@@ -1427,6 +2425,16 @@ void browser_view_open(void)
     g_last_mouse_x = g_last_mouse_y = -1.0f;
 
     start_browser_session();
+    if (g_manga_browser_auto_view_enabled && depth_inference_is_enabled())
+    {
+
+        g_page_input_focus.store(true);
+        set_manga_reader_focus_emulation(true, true);
+        g_manga_panel_reinspection_pending = true;
+        g_manga_panel_reinspection_after = std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(750);
+        app_log("browser-manga-control", "Browser panel reopened; manga reader focus restored and image bounds refresh scheduled");
+    }
     browser_view_set_capture_visible(true);
 }
 
@@ -1452,6 +2460,24 @@ void browser_view_open_url(const std::string& url)
 void browser_view_close(void)
 {
 
+    if (g_manga_browser_auto_view_enabled && depth_inference_is_enabled())
+    {
+
+        browser_view_hide();
+        return;
+    }
+
+    g_browser_panel_visible.store(false);
+    set_manga_reader_focus_emulation(false);
+    g_manga_last_auto_inspected_url.clear();
+    g_manga_last_auto_captured_url.clear();
+    g_manga_last_no_candidate_logged_url.clear();
+    g_manga_open_capture_when_saved = false;
+    g_manga_browser_auto_view_enabled = false;
+    clear_manga_page_change_wait("Browser reader was closed");
+    g_manga_inspection_retry_url.clear();
+    g_manga_inspection_retry_attempts = 0;
+    g_manga_panel_reinspection_pending = false;
     release_captured_page_mouse_buttons();
     cdp_client_release_focused_editable_selection();
     g_browser_open.store(false);
@@ -1486,6 +2512,26 @@ void browser_view_close(void)
     browser_view_set_capture_visible(false);
 }
 
+void browser_view_hide(void)
+{
+
+    g_browser_panel_visible.store(false);
+    release_captured_page_mouse_buttons();
+    g_address_pointer_captured = false;
+    g_last_mouse_x = -1.0f;
+    g_last_mouse_y = -1.0f;
+    g_vr_keyboard_active = false;
+    g_vr_keyboard_address_editing = false;
+    if (g_manga_browser_auto_view_enabled && depth_inference_is_enabled())
+    {
+
+        g_page_input_focus.store(true);
+        set_manga_reader_focus_emulation(true);
+    }
+    browser_view_set_capture_visible(false);
+    app_log("browser", "VR Browser panel hidden; Chrome session and hidden manga reader remain active without raising the Chrome window");
+}
+
 void browser_view_set_capture_visible(bool visible)
 {
 
@@ -1508,6 +2554,11 @@ void browser_view_shutdown(void)
 {
 
     g_browser_open.store(false);
+    g_browser_panel_visible.store(false);
+    g_manga_focus_emulation_enabled = false;
+    g_manga_panel_reinspection_pending = false;
+    g_manga_inspection_retry_url.clear();
+    g_manga_inspection_retry_attempts = 0;
     g_page_input_focus.store(false);
     g_page_fullscreen.store(false);
     g_screencast_requested.store(false);
@@ -1544,6 +2595,8 @@ void browser_view_shutdown(void)
 void browser_view_notify_chrome_closed(void)
 {
 
+    g_browser_panel_visible.store(false);
+    g_manga_depth_shutdown_pending.store(true);
     g_page_input_focus.store(false);
     g_browser_open.store(false);
     g_page_fullscreen.store(false);
@@ -1570,6 +2623,188 @@ bool browser_view_is_open(void)
 {
 
     return g_browser_open.load();
+}
+
+bool browser_view_is_panel_visible(void)
+{
+
+    return g_browser_panel_visible.load();
+}
+
+bool browser_view_vr_manga_auto_view_active(void)
+{
+
+    return g_browser_open.load() && g_manga_browser_auto_view_enabled &&
+           depth_inference_is_enabled();
+}
+
+bool browser_view_vr_manga_reader_owns_current_image(void)
+{
+
+    if (!browser_view_vr_manga_auto_view_active() ||
+        g_manga_browser_display_image_path.empty())
+    {
+
+        return false;
+    }
+
+    const std::filesystem::path browser_path =
+        g_manga_browser_display_image_path.lexically_normal();
+    if (manga_scene_renderer_is_open_for_source(browser_path))
+        return true;
+
+    const ImageViewerState& image_state = image_viewer_get_state();
+    if (!image_state.loaded || image_state.path.empty())
+        return false;
+
+    const std::wstring current_path = image_state.path.lexically_normal().wstring();
+    const std::wstring browser_path_string = browser_path.wstring();
+    return _wcsicmp(current_path.c_str(), browser_path_string.c_str()) == 0;
+}
+
+bool browser_view_vr_manga_page_ready(void)
+{
+
+    if (!browser_view_vr_manga_auto_view_active() || g_manga_page_change_pending ||
+        g_manga_open_capture_when_saved)
+    {
+
+        return false;
+    }
+
+    {
+
+        std::lock_guard<std::mutex> lock(g_manga_capture_mutex);
+        if (g_manga_capture_in_progress)
+            return false;
+    }
+
+    const ImageViewerState& image_state = image_viewer_get_state();
+    return image_state.loaded && manga_scene_renderer_is_open_for_source(image_state.path);
+}
+
+bool browser_view_vr_click_manga_page_quadrant(int direction)
+{
+
+    if (direction == 0 || !browser_view_vr_manga_page_ready() ||
+        !cdp_client_is_page_ready())
+    {
+
+        return false;
+    }
+
+    const std::string current_url = current_url_copy();
+    if (current_url.empty())
+    {
+
+        return false;
+    }
+
+    double image_left = 0.0;
+    double image_top = 0.0;
+    double image_width = 0.0;
+    double image_height = 0.0;
+    {
+
+        std::lock_guard<std::mutex> lock(g_manga_inspection_mutex);
+        if (g_manga_inspection_in_progress || !g_manga_inspection_has_result ||
+            g_manga_inspection_result.page_url != current_url)
+        {
+
+            return false;
+        }
+
+        const int selected_index = g_manga_inspection_result.selected_index;
+        if (selected_index < 0 ||
+            static_cast<std::size_t>(selected_index) >= g_manga_inspection_result.candidates.size())
+        {
+
+            return false;
+        }
+
+        const CdpPageImageCandidate& candidate =
+            g_manga_inspection_result.candidates[static_cast<std::size_t>(selected_index)];
+        if (!candidate.accepted || candidate.selected_src.empty() ||
+            !candidate.visible || !candidate.in_viewport ||
+            candidate.displayed_width <= 1.0 || candidate.displayed_height <= 1.0)
+        {
+
+            return false;
+        }
+
+        image_left = candidate.position_x;
+        image_top = candidate.position_y;
+        image_width = candidate.displayed_width;
+        image_height = candidate.displayed_height;
+    }
+
+    if (g_mouse_captured[0] || g_mouse_captured[1] || g_mouse_captured[2])
+    {
+
+        return false;
+    }
+
+    int viewport_width = 0;
+    int viewport_height = 0;
+    cdp_client_get_viewport_size(&viewport_width, &viewport_height);
+    if (viewport_width <= 1 || viewport_height <= 1)
+    {
+
+        return false;
+    }
+
+    const double visible_left = std::max(0.0, image_left);
+    const double visible_top = std::max(0.0, image_top);
+    const double visible_right = std::min(static_cast<double>(viewport_width),
+                                          image_left + image_width);
+    const double visible_bottom = std::min(static_cast<double>(viewport_height),
+                                           image_top + image_height);
+    const double visible_width = visible_right - visible_left;
+    const double visible_height = visible_bottom - visible_top;
+    if (visible_width <= 1.0 || visible_height <= 1.0)
+    {
+
+        return false;
+    }
+
+    const double page_x = visible_left + visible_width *
+        (direction < 0 ? 0.25 : 0.75);
+    const double page_y = visible_top + visible_height * 0.50;
+    set_manga_reader_focus_emulation(true, true);
+    g_page_input_focus.store(true);
+    if (!cdp_client_dispatch_mouse_event("mouseMoved", page_x, page_y,
+                                          "none", 0, 0, 0))
+    {
+
+        return false;
+    }
+
+    if (!cdp_client_dispatch_mouse_event("mousePressed", page_x, page_y,
+                                          "left", 1, 1, 0))
+    {
+
+        return false;
+    }
+
+    if (!cdp_client_dispatch_mouse_event("mouseReleased", page_x, page_y,
+                                          "left", 0, 1, 0))
+    {
+
+        cdp_client_dispatch_mouse_event("mouseReleased", page_x, page_y,
+                                          "left", 0, 1, 0);
+        return false;
+    }
+
+    g_last_page_mouse_x = page_x;
+    g_last_page_mouse_y = page_y;
+    g_page_input_focus.store(true);
+    begin_manga_page_change_wait();
+    app_log("browser-manga-control", "VR joystick clicked %s manga-image quadrant at %.1f, %.1f image=%.1f,%.1f %.1fx%.1f visible=%.1f,%.1f %.1fx%.1f viewport=%dx%d",
+            direction < 0 ? "left/back" : "right/forward", page_x, page_y,
+            image_left, image_top, image_width, image_height,
+            visible_left, visible_top, visible_width, visible_height,
+            viewport_width, viewport_height);
+    return true;
 }
 
 bool browser_view_vr_keyboard_active(void)
@@ -2008,9 +3243,18 @@ void browser_view_draw_fullscreen(ImVec2 screen_pos, ImVec2 size)
     ImGui::PopStyleVar(3);
 }
 
+void browser_view_update(void)
+{
+
+    consume_browser_depth_shutdown_request();
+    update_background_manga_auto_view();
+    update_manga_page_change_wait();
+}
+
 void browser_view_draw(ImVec2 size, BrowserRenderSurface surface)
 {
 
+    consume_browser_depth_shutdown_request();
     if (g_was_drawing_fullscreen_surface)
     {
 
@@ -2102,6 +3346,100 @@ void browser_view_draw(ImVec2 size, BrowserRenderSurface surface)
     }
 
     const std::string current_url = current_url_copy();
+    if (!depth_inference_is_enabled())
+    {
+
+        set_manga_reader_focus_emulation(false);
+        g_manga_browser_auto_view_enabled = false;
+        g_manga_last_auto_captured_url.clear();
+        g_manga_open_capture_when_saved = false;
+        clear_manga_page_change_wait("Depth feature was disabled");
+        g_manga_panel_reinspection_pending = false;
+        g_manga_inspection_retry_url.clear();
+        g_manga_inspection_retry_attempts = 0;
+    }
+
+    const bool internal_browser_page = is_internal_browser_url(current_url);
+    if (surface == BrowserRenderSurface::VR && page_ready && internal_browser_page)
+    {
+
+        g_manga_last_auto_inspected_url.clear();
+        g_manga_inspection_retry_url.clear();
+        g_manga_inspection_retry_attempts = 0;
+        g_manga_open_capture_when_saved = false;
+    }
+    else if (surface == BrowserRenderSurface::VR && page_ready && !internal_browser_page)
+    {
+
+        maybe_start_manga_page_inspection(current_url);
+    }
+    bool manga_inspection_has_result = false;
+    bool manga_inspection_active = false;
+    std::string manga_inspection_page_url;
+    std::string manga_inspection_selected_url;
+    bool manga_inspection_selected_accepted = false;
+    std::size_t manga_inspection_selected_dom_index = 0;
+    bool manga_inspection_has_selection = false;
+    {
+
+        std::lock_guard<std::mutex> lock(g_manga_inspection_mutex);
+        manga_inspection_has_result = g_manga_inspection_has_result;
+        manga_inspection_active = g_manga_inspection_in_progress;
+        if (manga_inspection_has_result)
+        {
+
+            const CdpPageImageInspection& result = g_manga_inspection_result;
+            manga_inspection_page_url = result.page_url;
+            if (result.selected_index >= 0 &&
+                static_cast<std::size_t>(result.selected_index) < result.candidates.size())
+            {
+
+                const CdpPageImageCandidate& selected =
+                    result.candidates[static_cast<std::size_t>(result.selected_index)];
+                manga_inspection_selected_url = selected.selected_src;
+                manga_inspection_selected_dom_index = selected.dom_index;
+                manga_inspection_selected_accepted = selected.accepted;
+                manga_inspection_has_selection = true;
+            }
+        }
+    }
+
+    const bool manga_inspection_result_is_current_page =
+        manga_inspection_has_result && manga_inspection_page_url == current_url;
+    const bool manga_candidate_available = surface == BrowserRenderSurface::VR &&
+        manga_inspection_result_is_current_page && manga_inspection_has_selection &&
+        manga_inspection_selected_accepted && !manga_inspection_selected_url.empty();
+    if (surface == BrowserRenderSurface::VR && manga_inspection_result_is_current_page &&
+        !manga_inspection_active && !manga_candidate_available && depth_inference_is_enabled())
+    {
+
+        g_manga_open_capture_when_saved = false;
+        if (g_manga_last_no_candidate_logged_url != current_url)
+        {
+
+            g_manga_last_no_candidate_logged_url = current_url;
+            app_log("browser-manga-detect", "No qualifying manga image on the current page; Depth remains enabled while browsing");
+        }
+    }
+    else if (manga_candidate_available)
+    {
+
+        g_manga_last_no_candidate_logged_url.clear();
+    }
+
+    if (surface == BrowserRenderSurface::VR && depth_inference_is_enabled() &&
+        g_manga_browser_auto_view_enabled && manga_candidate_available &&
+        !current_url.empty() && g_manga_last_auto_captured_url != current_url &&
+        !g_manga_open_capture_when_saved)
+    {
+
+        g_manga_last_auto_captured_url = current_url;
+        g_manga_open_capture_when_saved = true;
+        app_log("browser-manga-control", "Automatically capturing the next manga page for the VR image view: %s",
+                current_url.c_str());
+        start_manga_original_image_capture(manga_inspection_selected_url,
+                                           manga_inspection_selected_dom_index);
+    }
 
     if (g_keyboard_address_navigation_pending && current_url != g_keyboard_address_original_url)
     {
@@ -2182,9 +3520,57 @@ void browser_view_draw(ImVec2 size, BrowserRenderSurface surface)
     ImGui::EndDisabled();
     if (back_clicked) cdp_client_go_back();
     if (forward_clicked) cdp_client_go_forward();
-    if (reload_clicked) cdp_client_reload();
+    if (reload_clicked)
+    {
+
+        g_manga_last_auto_inspected_url.clear();
+        cdp_client_reload();
+    }
     ImGui::SameLine();
 
+    bool manga_inspection_in_progress = manga_inspection_active;
+    bool manga_capture_in_progress_for_toolbar = false;
+    {
+
+        std::lock_guard<std::mutex> lock(g_manga_capture_mutex);
+        manga_capture_in_progress_for_toolbar = g_manga_capture_in_progress;
+    }
+    if (surface == BrowserRenderSurface::VR && manga_inspection_in_progress)
+    {
+
+        ImGui::TextDisabled("Scanning page for manga images...");
+        ImGui::SameLine();
+    }
+    if (surface == BrowserRenderSurface::VR && depth_inference_is_enabled() &&
+        manga_candidate_available)
+    {
+
+        const char* capture_label = manga_capture_in_progress_for_toolbar
+            ? "Capturing..." : "Enable Depth";
+        ImGui::BeginDisabled(manga_capture_in_progress_for_toolbar || g_manga_open_capture_when_saved);
+        const bool enable_depth_clicked = ImGui::Button(capture_label,
+            ImVec2(116.0f * vr_toolbar_scale, frame_height));
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered())
+        {
+
+            ImGui::SetTooltip("Capture the selected manga image, show it flat, then replace it with the depth-processed VR scene.");
+        }
+        if (enable_depth_clicked)
+        {
+
+            g_manga_browser_auto_view_enabled = true;
+            g_page_input_focus.store(true);
+            set_manga_reader_focus_emulation(true);
+            g_manga_last_auto_captured_url = current_url;
+            g_manga_open_capture_when_saved = true;
+            begin_manga_page_change_wait();
+            start_manga_original_image_capture(manga_inspection_selected_url,
+                                               manga_inspection_selected_dom_index);
+            app_log("browser-manga-control", "Browser manga auto-view enabled for subsequent page navigation");
+        }
+        ImGui::SameLine();
+    }
     const float item_spacing = ImGui::GetStyle().ItemSpacing.x;
     const float bp_indicator_width = ImGui::CalcTextSize("BP: Port unavailable").x + item_spacing;
     const float bookmark_button_width = frame_height + item_spacing;
@@ -2410,6 +3796,51 @@ void browser_view_draw(ImVec2 size, BrowserRenderSurface surface)
 
     ImGui::EndChild();
     ImGui::PopStyleVar(8);
+
+    bool manga_capture_in_progress = false;
+    bool manga_capture_has_result = false;
+    std::string manga_capture_error;
+    std::filesystem::path manga_capture_saved_path;
+    {
+
+        std::lock_guard<std::mutex> lock(g_manga_capture_mutex);
+        manga_capture_in_progress = g_manga_capture_in_progress;
+        manga_capture_has_result = g_manga_capture_has_result;
+        manga_capture_error = g_manga_capture_error;
+        manga_capture_saved_path = g_manga_capture_saved_path;
+    }
+
+    if (surface == BrowserRenderSurface::VR && g_manga_open_capture_when_saved &&
+        manga_capture_has_result && !manga_capture_in_progress)
+    {
+
+        g_manga_open_capture_when_saved = false;
+        if (manga_capture_error.empty() && !manga_capture_saved_path.empty())
+        {
+
+            if (image_viewer_open(manga_capture_saved_path))
+            {
+
+                app_log("browser-image-capture", "Opened captured manga image flat while depth inference runs: '%ls'",
+                        manga_capture_saved_path.c_str());
+                mark_manga_page_image_opened(manga_capture_saved_path);
+            }
+            else
+            {
+
+                set_local_status("The manga image was captured, but the existing image viewer could not open it.");
+                clear_manga_page_change_wait("captured manga image could not be opened");
+            }
+        }
+        else
+        {
+
+            set_local_status(manga_capture_error.empty()
+                ? "The manga image capture did not produce a saved file."
+                : manga_capture_error);
+            clear_manga_page_change_wait("manga image capture failed");
+        }
+    }
 
     if (!g_browser_open.load())
     {

@@ -66,6 +66,7 @@ struct VrChromaKeySettings
     float sampled_colors[3][3] = {};
     float sampled_color_radii[3] = {};
     int sampled_color_count = 0;
+    bool chroma_key_enabled = false;
     bool edge_connected = true;
     bool matte_preview = false;
 };

@@ -63,6 +63,7 @@
 #include <GLFW/glfw3.h>
 
 void ui_desktop_render(GLFWwindow* window);
+bool ui_image_navigate(int direction);
 void ui_apply_style(void);
 void ui_desktop_apply_scale(void);
 float ui_desktop_scale_value(float value);

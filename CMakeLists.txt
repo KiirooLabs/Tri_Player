@@ -121,7 +121,11 @@ add_executable(Tri_Player
     src/app/main.cpp
     src/app/app.cpp
     src/app/script_playback.cpp
+    src/ai/depth_installer.cpp
+    src/ai/depth_inference.cpp
     src/media/media_player.cpp
+    src/media/image_viewer.cpp
+    src/media/manga_scene_renderer.cpp
     src/media/video_format.cpp
     src/media/thumbnail_video_analysis.cpp
     src/media/vr_preview.cpp
@@ -207,6 +211,17 @@ if(TRI_PLAYER_ENABLE_LIBMPV)
 else()
     message(STATUS "libmpv video backend is disabled. Set TRI_PLAYER_ENABLE_LIBMPV=ON after installing its Windows package.")
 endif()
+
+add_custom_command(TARGET Tri_Player POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:Tri_Player>/resources/ai"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_SOURCE_DIR}/resources/ai/depth_anything_v2_install.ps1"
+        "$<TARGET_FILE_DIR:Tri_Player>/resources/ai/depth_anything_v2_install.ps1"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_SOURCE_DIR}/resources/ai/depth_anything_v2_worker.py"
+        "$<TARGET_FILE_DIR:Tri_Player>/resources/ai/depth_anything_v2_worker.py"
+    VERBATIM
+)
 
 set_target_properties(Tri_Player PROPERTIES
     OUTPUT_NAME "Tri_Player"

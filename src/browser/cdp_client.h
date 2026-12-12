@@ -64,6 +64,16 @@
  * input events in page coordinates; insert_text() sends text through CDP's input
  * path. These are asynchronous protocol operations, not direct DOM calls.
  *
+ * PAGE IMAGE INSPECTION
+ * --------------------
+ * cdp_client_inspect_page_images(callback) asynchronously enumerates the active page
+ * image elements, records source/layout/visibility/lazy-load metadata, ranks likely
+ * manga-page candidates, and reports the result without capturing or changing images.
+ * cdp_client_capture_page_image(url, callback) retrieves the original response bytes
+ * for an inspected image through the Network domain, or reads an accessible blob/data
+ * URL in the page context. It does not screenshot, replace, or modify the webpage.
+ * Both callbacks run asynchronously on the CDP response path.
+ *
  * FOCUSED EDITABLE / SOFTWARE KEYBOARD
  * -----------------------------------
  * cdp_client_query_focused_editable(callback) asynchronously inspects the focused
@@ -98,9 +108,11 @@
 #ifndef TRI_PLAYER_CDP_CLIENT_H
 #define TRI_PLAYER_CDP_CLIENT_H
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 struct CdpFocusedEditableField
 {
@@ -115,6 +127,62 @@ struct CdpFocusedEditableField
 
 using CdpFocusedEditableCallback =
     std::function<void(const CdpFocusedEditableField&)>;
+
+struct CdpPageImageCandidate
+{
+    std::size_t dom_index = 0;
+    std::string current_src;
+    std::string src;
+    std::string lazy_src;
+    std::string srcset;
+    std::string selected_src;
+    std::string source_type;
+    std::string alt;
+    std::string title;
+    std::string class_name;
+    std::string element_id;
+    int natural_width = 0;
+    int natural_height = 0;
+    double displayed_width = 0.0;
+    double displayed_height = 0.0;
+    double position_x = 0.0;
+    double position_y = 0.0;
+    bool visible = false;
+    bool in_viewport = false;
+    bool complete = false;
+    bool lazy = false;
+    int score = 0;
+    bool accepted = false;
+    bool selected = false;
+    std::string ranking_reason;
+};
+
+struct CdpPageImageInspection
+{
+    std::string page_url;
+    std::string page_title;
+    int viewport_width = 0;
+    int viewport_height = 0;
+    std::size_t image_element_count = 0;
+    std::vector<CdpPageImageCandidate> candidates;
+    int selected_index = -1;
+    std::string selection_reason;
+    std::string error;
+};
+
+using CdpPageImageInspectionCallback =
+    std::function<void(const CdpPageImageInspection&)>;
+
+struct CdpPageImageCapture
+{
+    std::string image_url;
+    std::string mime_type;
+    std::vector<std::uint8_t> bytes;
+    std::string error;
+};
+
+using CdpPageImageCaptureCallback =
+    std::function<void(const CdpPageImageCapture&)>;
 
 enum CdpWebXrEvent : std::uint32_t
 {
@@ -142,10 +210,15 @@ bool cdp_client_navigate(const std::string& url);
 bool cdp_client_go_back(void);
 bool cdp_client_go_forward(void);
 bool cdp_client_reload(void);
+bool cdp_client_inspect_page_images(CdpPageImageInspectionCallback callback);
+bool cdp_client_capture_page_image(const std::string& image_url,
+                                   std::size_t dom_index,
+                                   CdpPageImageCaptureCallback callback);
 bool cdp_client_dispatch_mouse_event(const char* type, double x, double y,
                                      const char* button, int buttons,
                                      int click_count, int modifiers,
                                      double delta_x = 0.0, double delta_y = 0.0);
+bool cdp_client_set_focus_emulation_enabled(bool enabled);
 bool cdp_client_dispatch_key_event(const char* type, const char* key,
                                    const char* code, int virtual_key_code,
                                    int modifiers, bool auto_repeat = false);

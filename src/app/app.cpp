@@ -10,6 +10,8 @@
  *   shutdown ordering consistent with each subsystem's dependencies.
  */
 #include "app.h"
+#include "ai/depth_installer.h"
+#include "ai/depth_inference.h"
 #include "core/log.h"
 #include "app/script_playback.h"
 #include "browser/cdp_client.h"
@@ -35,6 +37,8 @@
 #include "ui/vr_ui.h"
 #include "ui/devices_window.h"
 #include "media/media_player.h"
+#include "media/image_viewer.h"
+#include "media/manga_scene_renderer.h"
 #include "media/video_format.h"
 #include "media/vr_session.h"
 
@@ -87,6 +91,8 @@ namespace
 
         g_redraw_frame = nullptr;
 
+        run_shutdown_stage("Depth page inference", [] { depth_inference_shutdown(); });
+        run_shutdown_stage("Depth model installer", [] { depth_installer_shutdown(); });
         run_shutdown_stage("Browser view", [] { browser_view_shutdown(); });
         run_shutdown_stage("Live position input", [] { live_input::shutdown(); });
         run_shutdown_stage("Buttplug server", []
@@ -102,6 +108,9 @@ namespace
         run_shutdown_stage("VR UI", [] { vr_ui_shutdown(); });
         run_shutdown_stage("OpenXR session", [] { vr_session_shutdown(); });
         run_shutdown_stage("Script playback", [] { script_playback_shutdown(); });
+        run_shutdown_stage("Manga 2.5D scene renderer", [] { manga_scene_renderer_shutdown(); });
+        run_shutdown_stage("Image viewer", [] { image_viewer_shutdown(); });
+        run_shutdown_stage("Manga image cache", [] { browser_view_clear_manga_cache(); });
         run_shutdown_stage("Media player", [] { media_player_shutdown(); });
         run_shutdown_stage("Device engines", [] { devices_window_shutdown(); });
 
@@ -214,13 +223,66 @@ int app_run(void)
 
         section_start = std::chrono::steady_clock::now();
         ui_desktop_render(window);
+        browser_view_update();
         ui_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - section_start).count();
 
         int source_width = 0;
         int source_height = 0;
-        const unsigned int source_texture = media_player_get_source_texture(&source_width, &source_height);
-        vr_session_render_frame(source_texture, source_width, source_height, video_format_get());
+        const ImageViewerState& image_state = image_viewer_get_state();
+        const DepthInferenceSnapshot depth_state = depth_inference_get_snapshot();
+        static std::filesystem::path last_auto_depth_scene_input;
+        if (!depth_state.enabled || !image_state.loaded)
+        {
+
+            last_auto_depth_scene_input.clear();
+        }
+        else if (depth_state.running && depth_state.input_path == image_state.path)
+        {
+
+            last_auto_depth_scene_input.clear();
+        }
+        else if (depth_state.completed && !depth_state.running &&
+                 depth_state.input_path == image_state.path &&
+                 !depth_state.output_path.empty() &&
+                 last_auto_depth_scene_input != image_state.path)
+        {
+
+            last_auto_depth_scene_input = image_state.path;
+            if (manga_scene_renderer_open(image_state.path, depth_state.output_path))
+            {
+
+                app_log("manga-scene", "Automatically promoted local image to 2.5D after depth inference: '%ls'",
+                        image_state.path.c_str());
+            }
+            else
+            {
+
+                app_log("manga-scene", "Depth map completed but the 2.5D scene could not be prepared for '%ls'",
+                        image_state.path.c_str());
+            }
+        }
+        const unsigned int source_texture = image_state.loaded
+            ? image_state.texture
+            : media_player_get_source_texture(&source_width, &source_height);
+        if (image_state.loaded)
+        {
+            source_width = image_state.width;
+            source_height = image_state.height;
+        }
+        VideoFormat source_format = video_format_get();
+        if (image_state.loaded)
+        {
+            source_format.projection = VrProjection::Perspective;
+            source_format.stereo = VrStereo::Mono;
+            source_format.aspect = VrAspect::Auto;
+            source_format.fov_degrees = 0;
+            source_format.pixel_aspect_ratio = 1.0;
+            source_format.stereo_horizontal_offset = 0.0;
+            source_format.stereo_swap_eyes = false;
+        }
+        vr_session_render_frame(source_texture, source_width, source_height, source_format,
+                                image_state.loaded);
 
         static bool previous_xr_running = false;
         const bool xr_running = vr_session_is_running();

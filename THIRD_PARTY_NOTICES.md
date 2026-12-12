@@ -73,6 +73,18 @@ See `third_party/mpv/README.md` for the package selection and installation detai
   - `mpv-2.dll`: `3f0d7693fc9689d733b507d264d1acfaf3be0863b92b5043d6ce210f73b5363e`
   - `mpv.lib`: `488ed297e4a75b468a6993605cf4624dc316eae0ec71700a9459f686abd2fd27`
 
+## Optional Depth Anything V2 Small model and runtime
+
+Tri_Player now implements an optional local depth-inference path using the official Transformers checkpoint **Depth Anything V2 Small**. The model and its weights are not bundled in the application source or release executable; the user can install them on demand from the app's **Depth** menu. The application package does include two bootstrap resources, `resources/ai/depth_anything_v2_install.ps1` and `resources/ai/depth_anything_v2_worker.py`; CMake copies them beside `Tri_Player.exe`, and release archives must preserve that directory structure. The downloaded model and isolated Python environment are installed under `%LOCALAPPDATA%\Tri_Player\AI\DepthAnythingV2\`.
+
+The Depth Anything V2 upstream repository and selected Small checkpoint are identified as **Apache-2.0**. The installer is pinned to `depth-anything/Depth-Anything-V2-Small-hf` revision `5426e4f0f36572d16453bbda7a8389317b1bef99`, with `model.safetensors` verified against its expected SHA-256. The upstream project identifies Base, Large, and Giant checkpoints as **CC BY-NC 4.0**; those variants are not downloaded or offered by the current application.
+
+The installer acquires uv 0.13.14, managed CPython 3.12.16, PyTorch 2.15.0, Transformers 5.27.0, SafeTensors 0.8.0, Pillow 13.0.0, Hugging Face Hub 2.7.0, and NumPy 2.5.5. PyTorch's accelerator-specific packages are selected automatically. It records the resolved Python package versions and a package-metadata inventory, verifies the model checkpoint, and runs an inference smoke test before the app considers the installation ready. This package inventory is not a complete SBOM or a legal audit of every transitive or CUDA/XPU runtime component.
+
+The model, interpreter, bootstrap tool, Python packages, and accelerator runtimes retain their own licenses and redistribution obligations; managing or launching them from Tri_Player does not automatically relicense them under GPL-3.0-only. The inference worker runs as a separate Python process and communicates with C++ through pipes. Process separation is an architectural risk-reduction measure, not a legal guarantee that every distribution combination is independent or redistributable. Before shipping downloaded components, verify exact versions, attribution, license texts, corresponding-source obligations, model-card terms, and platform-specific runtime conditions.
+
+ComicsDepth, SAM 2, LaMa, the larger Depth Anything V2 checkpoints, and training datasets are not current dependencies and are not downloaded by the installer. The current integration and its remaining licensing caveats are documented in [docs/AI_MODELS_AND_LICENSES.md](docs/AI_MODELS_AND_LICENSES.md).
+
 ## Protocol references
 
 The PowerShot driver's protocol is based on the Intiface/Buttplug `kiroo-powershot` device handler (see the comment at the top of `src/devices/powershot/powershot_engine.c`), and the local live-input server implements the Buttplug MessageVersion 3 WebSocket protocol. The Buttplug and Intiface projects are distributed under the BSD-3-Clause license. If any of their source text was copied rather than only the protocol facts, retain their copyright notice; otherwise this entry is an acknowledgment.

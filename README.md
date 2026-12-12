@@ -3,7 +3,7 @@
 
 # Tri_Player
 
-A Windows desktop media player with optional OpenXR (SteamVR) headset output, an embedded web Browser panel, and BLE control of Kiiroo devices (Keon 2, PowerBlow R1, PowerShot). It plays funscript-scripted video, can derive PowerShot output from the video itself, and accepts live position input from a local Buttplug client.
+A Windows desktop media player with optional OpenXR headset output, an embedded Chrome-based Browser, still-image browsing, and BLE control of Kiiroo devices (Keon 2, PowerBlow R1, PowerShot). It plays funscript-scripted video, can derive PowerShot output from video frames, accepts live position input from a local Buttplug client, and can turn manga pages into an approximate 2.5D VR scene using the optional local Depth Anything V2 Small model. A see-through AR mode uses OpenXR alpha blending and chroma keying on compatible runtimes.
 
 > **Status:** Beta. Device support is hardware-tested only for the Keon 2; read [docs/devices/powerblow.md](docs/devices/powerblow.md) before using PowerBlow. Use at your own risk.
 
@@ -14,7 +14,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how it works and [docs/devi
 - Windows 10/11, 64-bit.
 - A GPU/driver with OpenGL 3 support.
 - **To build:** Visual Studio 2022 (or Build Tools) with the *Desktop development with C++* workload and a Windows 10/11 SDK, [CMake](https://cmake.org/) 3.21 or newer, and [Git](https://git-scm.com/).
-- **Optional at runtime:** Google Chrome (Browser panel); an OpenXR runtime such as SteamVR (headset output); a Bluetooth LE adapter (device connections).
+- **Optional at runtime:** Google Chrome (Browser panel); an OpenXR runtime such as SteamVR (headset output); a Bluetooth LE adapter (device connections). The Depth Anything V2 installer needs an internet connection for its first-time runtime/model downloads. See-through AR requires an OpenXR runtime that advertises both opaque and alpha-blend modes; the headset/runtime must provide the environment background.
 - **For prebuilt Windows releases:** Microsoft Visual C++ v14 Redistributable (x64), installed separately if it is not already present. [Download the x64 Redistributable](https://aka.ms/vc14/vc_redist.x64.exe).
 
 ## Building from source
@@ -80,7 +80,11 @@ The build also places these runtime files in that folder:
 
 ```text
 build\Release\mpv-2.dll
+build\Release\resources\ai\depth_anything_v2_install.ps1
+build\Release\resources\ai\depth_anything_v2_worker.py
 ```
+
+The two files under `resources\ai\` are required by the optional Depth Anything V2 installer and inference worker. Keep the complete `resources\ai\` directory beside `Tri_Player.exe`; the model weights and isolated Python environment are downloaded separately when requested.
 
 Run the application:
 
@@ -119,12 +123,14 @@ THIRD_PARTY_NOTICES.md
 THIRD_PARTY_LICENSES/
 docs/
 src/ui/res/
+resources/ai/
 ```
 
 - `Tri_Player.exe` is the main application.
 - `mpv-2.dll` provides the libmpv video playback backend.
 - `src/ui/res/` contains the application's interface graphics and icons. Preserve this directory and its relative path.
-- `docs/` contains the architecture and device documentation.
+- `resources/ai/` contains the PowerShell installer and Python worker used by the optional Depth Anything V2 feature. Preserve both files and their relative paths, even before installing the model.
+- `docs/` contains the architecture, AI licensing, and device documentation.
 - `THIRD_PARTY_LICENSES/` contains collected third-party license texts.
 - `LICENSE` and `THIRD_PARTY_NOTICES.md` provide the project's licensing and attribution information.
 
@@ -137,7 +143,7 @@ The static `.lib` files used during compilation are not runtime dependencies and
 3. Install the [Microsoft Visual C++ v14 Redistributable (x64)](https://aka.ms/vc14/vc_redist.x64.exe) if it is not already installed.
 4. Run `Tri_Player.exe`.
 
-Keep `mpv-2.dll` and the `src/ui/res/` directory in their original locations relative to the main executable.
+Keep `mpv-2.dll`, `src/ui/res/`, and `resources/ai/` in their original locations relative to the main executable.
 
 ### Release source and licensing
 
@@ -147,13 +153,15 @@ Tri_Player application source is available in this repository under the GPL-3.0-
 
 See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and `THIRD_PARTY_LICENSES/` for third-party information. Any required corresponding source, build materials, modifications, and additional notices must be made available as required by the applicable licenses before binary distribution.
 
+The optional Depth Anything V2 Small integration is implemented, but its Python runtime and model checkpoint are not bundled in the source tree or release executable. The app installs them on demand under `%LOCALAPPDATA%\Tri_Player\AI\DepthAnythingV2\`; the small installer and worker scripts are shipped under `resources/ai/`. The model, checkpoint, Python packages, PyTorch build, and bootstrap tool retain their own licenses and are not relicensed under Tri_Player's GPL-3.0-only license. See [docs/AI_MODELS_AND_LICENSES.md](docs/AI_MODELS_AND_LICENSES.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
 ## License
 
 Copyright (C) 2026 Tri_Player contributors.
 
 Tri_Player application code is licensed under the **GNU General Public License version 3 only (GPL-3.0-only)**. You may redistribute and modify the covered code under the terms of that license. The complete license text is in [LICENSE](LICENSE). This project is provided without warranty; see the license for the full warranty disclaimer and terms.
 
-Third-party components are subject to their own licenses and notices, summarized in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Their applicable license texts and copyright notices must be preserved.
+Third-party components are subject to their own licenses and notices, summarized in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Their applicable license texts and copyright notices must be preserved. The optional Depth Anything V2 Small model and its downloaded runtime remain separately licensed and are not relicensed under GPL-3.0-only; see [AI model licensing and integration notes](docs/AI_MODELS_AND_LICENSES.md).
 
 Tri_Player is an independent Windows media player and VR companion for Kiiroo-compatible devices, maintained by KiirooLabs.
 This project is separate from the Nintendo Switch homebrew application TriPlayer by tallbl0nde. The two projects are independently developed and are not affiliated with one another.

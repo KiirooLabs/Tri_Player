@@ -21,6 +21,8 @@
  *   UI integration points rather than duplicating subsystem logic here.
  */
 #include "ui_desktop.h"
+#include "ai/depth_installer.h"
+#include "ai/depth_inference.h"
 #include "browser/browser_view.h"
 #include "browser/cdp_client.h"
 #include "devices_window.h"
@@ -32,6 +34,8 @@
 
 #include "imgui.h"
 #include "media/media_player.h"
+#include "media/image_viewer.h"
+#include "media/manga_scene_renderer.h"
 #include "media/video_format.h"
 #include "media/thumbnail_video_analysis.h"
 #include "media/vr_session.h"
@@ -80,6 +84,8 @@ namespace
     bool g_device_modal_open = false;
     bool g_request_file_explorer = false;
     bool g_file_explorer_open = false;
+    bool g_explorer_images_mode = false;
+    bool g_explorer_directory_has_images = false;
     bool g_fullscreen = false;
     int g_windowed_x = 100;
     int g_windowed_y = 100;
@@ -108,7 +114,7 @@ namespace
     bool g_webxr_suspended = false;
     bool g_vr_panel_play_requested = false;
     bool g_vr_ar_settings_open = false;
-    char g_vr_ar_sample_status[160] = "Select three background areas to capture a range of tones.";
+    char g_vr_ar_sample_status[192] = "See Through is active. Select background areas to make colors inside the media transparent.";
     bool g_vr_ar_sample_mode_active = false;
     int g_vr_ar_sample_count = 0;
     float g_vr_ar_pending_samples[3][3] = {};
@@ -162,7 +168,7 @@ namespace
             return;
         }
 
-        const bool browser_immersive = browser_view_is_open() &&
+        const bool browser_immersive = browser_view_is_panel_visible() &&
             browser_view_is_page_fullscreen() && !vr_session_is_running();
 
         if (browser_immersive && !g_browser_fullscreen_decorations_saved)
@@ -264,7 +270,7 @@ namespace
 
         ImGuiIO& io = ImGui::GetIO();
         const bool fullscreen_playback = !vr_session_is_running() &&
-            (g_fullscreen || (browser_view_is_open() && browser_view_is_page_fullscreen()));
+            (g_fullscreen || (browser_view_is_panel_visible() && browser_view_is_page_fullscreen()));
         const bool window_focused = glfwGetWindowAttrib(window, GLFW_FOCUSED) == GLFW_TRUE;
 
         static GLFWwindow* tracked_window = nullptr;
@@ -1005,6 +1011,7 @@ namespace
         std::filesystem::path path;
         std::string name;
         bool is_folder;
+        bool is_image;
         bool has_funscript;
     };
 
@@ -1604,6 +1611,40 @@ namespace
         }
     }
 
+    bool is_generated_depth_image(const std::filesystem::path& path)
+    {
+
+        if (_wcsicmp(path.extension().c_str(), L".png") != 0)
+        {
+
+            return false;
+        }
+        const std::wstring stem = path.stem().wstring();
+        return stem.size() >= 6 &&
+            _wcsicmp(stem.c_str() + stem.size() - 6, L"_depth") == 0;
+    }
+
+    bool is_image_file(const std::filesystem::path& path)
+    {
+
+        static const wchar_t* const extensions[] = {
+            L".png", L".jpg", L".jpeg", L".jpe", L".jfif", L".bmp", L".dib",
+            L".gif", L".tif", L".tiff", L".ico", L".webp", L".heic", L".heif",
+            L".avif", L".wdp", L".hdp", L".jxr"
+        };
+        for (const wchar_t* extension : extensions)
+        {
+
+            if (_wcsicmp(path.extension().c_str(), extension) == 0)
+            {
+
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     bool is_video_file(const std::filesystem::path& path)
     {
 
@@ -1634,6 +1675,7 @@ namespace
         g_explorer_entries.clear();
         g_explorer_selected.clear();
         g_explorer_message.clear();
+        g_explorer_directory_has_images = false;
         g_explorer_dir = dir;
 
         if (dir.empty())
@@ -1685,21 +1727,33 @@ namespace
             entry.path = path;
             entry.name = to_utf8(path.filename().wstring());
             entry.is_folder = is_folder;
+            entry.is_image = !is_folder && is_image_file(path) &&
+                !is_generated_depth_image(path);
             entry.has_funscript = false;
 
             if (!entry.is_folder)
             {
 
-                if (!is_video_file(path))
+                if (entry.is_image)
+                {
+
+                    g_explorer_directory_has_images = true;
+                }
+
+                if (g_explorer_images_mode ? !entry.is_image : !is_video_file(path))
                 {
 
                     continue;
                 }
 
-                std::filesystem::path script = path;
-                script.replace_extension(L".funscript");
-                std::error_code script_error;
-                entry.has_funscript = std::filesystem::exists(script, script_error);
+                if (!entry.is_image)
+                {
+
+                    std::filesystem::path script = path;
+                    script.replace_extension(L".funscript");
+                    std::error_code script_error;
+                    entry.has_funscript = std::filesystem::exists(script, script_error);
+                }
             }
             g_explorer_entries.push_back(entry);
         }
@@ -1801,7 +1855,9 @@ namespace
 
             ImGui::SameLine();
             std::string path_text = g_explorer_dir.empty() ? "No folder selected" : to_utf8(g_explorer_dir.wstring());
-            const float text_limit = ImGui::GetContentRegionAvail().x - button_size - ImGui::GetStyle().ItemSpacing.x * 2.0f;
+            const float explorer_controls_width = ui_scale_for_current_context(130.0f);
+            const float text_limit = ImGui::GetContentRegionAvail().x - explorer_controls_width -
+                                    ImGui::GetStyle().ItemSpacing.x * 3.0f;
             if (ImGui::CalcTextSize(path_text.c_str()).x > text_limit)
             {
 
@@ -1830,7 +1886,7 @@ namespace
             if (!g_explorer_dir.empty())
             {
 
-                ImGui::SameLine();
+                ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - explorer_controls_width);
                 const bool saved = find_bookmark(g_explorer_dir) >= 0;
                 
                 if (draw_icon_button("##ExplorerBookmark", saved ? g_icons.bookmarked : g_icons.bookmark_off,
@@ -1844,6 +1900,65 @@ namespace
                 {
 
                     ImGui::SetTooltip(saved ? "Remove from saved folders" : "Save this folder");
+                }
+
+                ImGui::SameLine();
+                const bool previous_images_mode = g_explorer_images_mode;
+                const float images_button_width = ui_scale_for_current_context(70.0f);
+                const ImVec2 images_button_pos = ImGui::GetCursorScreenPos();
+                const ImVec4 images_button_color = g_explorer_images_mode
+                    ? ImVec4(0.20f, 0.38f, 0.52f, 1.00f)
+                    : ImVec4(0.13f, 0.15f, 0.19f, 1.00f);
+                const ImVec4 images_button_hovered_color = g_explorer_images_mode
+                    ? ImVec4(0.24f, 0.46f, 0.62f, 1.00f)
+                    : ImVec4(0.19f, 0.23f, 0.29f, 1.00f);
+                const ImVec4 images_button_active_color = g_explorer_images_mode
+                    ? ImVec4(0.16f, 0.32f, 0.44f, 1.00f)
+                    : ImVec4(0.22f, 0.27f, 0.34f, 1.00f);
+                ImGui::PushStyleColor(ImGuiCol_Button, images_button_color);
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, images_button_hovered_color);
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive, images_button_active_color);
+                if (ImGui::Button("##ExplorerImagesMode", ImVec2(images_button_width, button_size)))
+                {
+
+                    g_explorer_images_mode = !g_explorer_images_mode;
+                }
+                ImGui::PopStyleColor(3);
+
+                const ImVec2 images_text_size = ImGui::CalcTextSize("Images");
+                ImGui::GetWindowDrawList()->AddText(
+                    ImVec2(images_button_pos.x + (images_button_width - images_text_size.x) * 0.5f,
+                        images_button_pos.y + (button_size - images_text_size.y) * 0.5f),
+                    ImGui::GetColorU32(ImGuiCol_Text), "Images");
+
+                if (!g_explorer_images_mode && g_explorer_directory_has_images)
+                {
+
+                    ImDrawList* draw_list = ImGui::GetWindowDrawList();
+                    const ImVec2 warning_center(
+                        images_button_pos.x + images_button_width - ui_scale_for_current_context(2.0f),
+                        images_button_pos.y + ui_scale_for_current_context(2.0f));
+                    const float warning_radius = ui_scale_for_current_context(6.0f);
+                    draw_list->AddCircleFilled(warning_center, warning_radius, IM_COL32(245, 190, 55, 255));
+                    const ImVec2 warning_text_size = ImGui::CalcTextSize("!");
+                    draw_list->AddText(ImVec2(warning_center.x - warning_text_size.x * 0.5f,
+                                            warning_center.y - warning_text_size.y * 0.5f - ui_scale_for_current_context(0.5f)),
+                                    IM_COL32(35, 29, 16, 255), "!");
+                }
+
+                if (ImGui::IsItemHovered())
+                {
+
+                    ImGui::SetTooltip(!g_explorer_images_mode && g_explorer_directory_has_images
+                        ? "Images are in this folder but hidden. Enable Images to view them."
+                        : (g_explorer_images_mode ? "Show images in this folder" : "Show videos in this folder"));
+                }
+
+                if (previous_images_mode != g_explorer_images_mode)
+                {
+
+                    const std::filesystem::path current_directory = g_explorer_dir;
+                    open_explorer_directory(current_directory);
                 }
             }
             ImGui::Spacing();
@@ -2030,7 +2145,9 @@ namespace
             else if (g_explorer_entries.empty())
             {
 
-                ImGui::TextDisabled("No folders or video files here.");
+                ImGui::TextDisabled(g_explorer_images_mode
+                    ? "No folders or image files here."
+                    : "No folders or video files here.");
             }
             else
             {
@@ -2150,7 +2267,7 @@ namespace
                         {
 
                             const bool failed = found != g_explorer_thumbs.end() && found->second.failed;
-                            const char* placeholder = failed ? "No preview" : "Loading...";
+                            const char* placeholder = entry.is_image ? "Image file" : (failed ? "No preview" : "Loading...");
                             const ImVec2 text_size = ImGui::CalcTextSize(placeholder);
                             list_draw->AddRectFilled(box_min, box_max, IM_COL32(20, 27, 36, 255), 6.0f);
                             list_draw->AddText(ImVec2(box_min.x + (icon_width - text_size.x) * 0.5f,
@@ -2183,21 +2300,41 @@ namespace
             }
             ImGui::EndChild();
 
-            if (open_video_requested && media_player_get_state().available && media_player_open(open_video_path))
+            if (open_video_requested)
             {
 
-                script_playback_load_for_video(open_video_path);
-                video_format_on_file_opened(open_video_path);
-                apply_cached_thumbnail_analysis(open_video_path);
-                g_file_explorer_open = false;
-                ImGui::CloseCurrentPopup();
+                const bool opened = is_image_file(open_video_path)
+                    ? image_viewer_open(open_video_path)
+                    : (media_player_get_state().available && media_player_open(open_video_path));
+                if (opened)
+                {
+
+                    if (is_image_file(open_video_path))
+                    {
+
+                        media_player_stop();
+                    }
+                    else
+                    {
+
+                        image_viewer_close();
+                        script_playback_load_for_video(open_video_path);
+                        video_format_on_file_opened(open_video_path);
+                        apply_cached_thumbnail_analysis(open_video_path);
+                    }
+                    g_file_explorer_open = false;
+                    ImGui::CloseCurrentPopup();
+                }
             }
 
             ImGui::Spacing();
-            std::string selected_text = "Select a video to preview.";
+            std::string selected_text = g_explorer_images_mode
+                ? "Select an image to view."
+                : "Select a video to preview.";
             std::filesystem::path selected_path;
 
             bool selected_is_video = false;
+            bool selected_is_image = false;
 
             for (const auto& entry : g_explorer_entries)
             {
@@ -2207,7 +2344,8 @@ namespace
 
                     selected_text = entry.name;
                     selected_path = entry.path;
-                    selected_is_video = !entry.is_folder;
+                    selected_is_video = !entry.is_folder && !entry.is_image;
+                    selected_is_image = !entry.is_folder && entry.is_image;
                     if (entry.has_funscript)
                     {
 
@@ -2226,18 +2364,31 @@ namespace
             }
 
             ImGui::SameLine(ImGui::GetWindowWidth() - ui_scale_for_current_context(214.0f));
-            ImGui::BeginDisabled(!selected_is_video || !player_state.available);
+            ImGui::BeginDisabled(!selected_is_image && (!selected_is_video || !player_state.available));
             
             if (ImGui::Button("Open", ImVec2(ui_scale_for_current_context(90.0f),
                                             ui_scale_for_current_context(34.0f))))
             {
 
-                if (media_player_open(selected_path))
+                const bool opened = selected_is_image
+                    ? image_viewer_open(selected_path)
+                    : media_player_open(selected_path);
+                if (opened)
                 {
 
-                    script_playback_load_for_video(selected_path);
-                    video_format_on_file_opened(selected_path);
-                    apply_cached_thumbnail_analysis(selected_path);
+                    if (selected_is_image)
+                    {
+
+                        media_player_stop();
+                    }
+                    else if (selected_is_video)
+                    {
+
+                        image_viewer_close();
+                        script_playback_load_for_video(selected_path);
+                        video_format_on_file_opened(selected_path);
+                        apply_cached_thumbnail_analysis(selected_path);
+                    }
                     g_file_explorer_open = false;
                     ImGui::CloseCurrentPopup();
                 }
@@ -2380,6 +2531,82 @@ namespace
 
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() - ui_scale_for_current_context(5.0f));
 
+        const DepthInstallerSnapshot depth_state = depth_installer_get_snapshot();
+        if (ImGui::BeginMenu("Depth"))
+        {
+
+            if (depth_state.installed)
+            {
+
+                ImGui::MenuItem("Depth Anything V2", nullptr, true, false);
+                ImGui::TextDisabled("Installed and inference-tested");
+            }
+            else if (depth_state.installing)
+            {
+
+                ImGui::TextDisabled("Installing Depth Anything V2");
+                ImGui::ProgressBar(
+                    static_cast<float>(depth_state.progress_percent) / 100.0f,
+                    ImVec2(ui_scale_for_current_context(190.0f), ui_scale_for_current_context(14.0f)));
+                ImGui::TextWrapped("%s", depth_state.message.c_str());
+            }
+            else
+            {
+
+                const char* install_label = depth_state.failed
+                    ? "Retry Depth Anything V2"
+                    : "Depth Anything V2";
+                if (ImGui::Selectable(install_label, false,
+                                      ImGuiSelectableFlags_NoAutoClosePopups))
+                {
+
+                    depth_installer_start();
+                }
+
+                if (depth_state.failed)
+                {
+
+                    ImGui::TextWrapped("%s", depth_state.message.c_str());
+                    ImGui::TextDisabled("Installer log: %LOCALAPPDATA%/Tri_Player/AI/DepthAnythingV2.install.log");
+                }
+                else
+                {
+
+                    ImGui::TextDisabled("One click installs the model and isolated runtime. Download size depends on the detected accelerator.");
+                }
+            }
+
+            if (manga_scene_renderer_has_scene())
+            {
+
+                ImGui::Separator();
+                bool scene_enabled = manga_scene_renderer_is_enabled();
+                if (ImGui::MenuItem("2.5D depth layers", nullptr, scene_enabled, true))
+                {
+
+                    manga_scene_renderer_set_enabled(!scene_enabled);
+                }
+                float depth_strength = manga_scene_renderer_get_depth_strength();
+                ImGui::BeginDisabled(!scene_enabled);
+                if (ImGui::SliderFloat("Depth strength", &depth_strength,
+                                       0.0f, 0.30f, "%.2f m"))
+                {
+
+                    manga_scene_renderer_set_depth_strength(depth_strength);
+                }
+                ImGui::EndDisabled();
+                if (ImGui::MenuItem("Return to flat image", nullptr, false, scene_enabled))
+                {
+
+                    manga_scene_renderer_set_enabled(false);
+                }
+            }
+
+            ImGui::EndMenu();
+        }
+
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() - ui_scale_for_current_context(5.0f));
+
         if (ImGui::BeginMenu("View"))
         {
 
@@ -2422,7 +2649,7 @@ namespace
                                     ui_scale_for_current_context(10.0f);
         ImGui::SetCursorPos(ImVec2(browser_button_x, button_y));
         const ImVec2 browser_button_pos = ImGui::GetCursorScreenPos();
-        const bool browser_open = browser_view_is_open();
+        const bool browser_open = browser_view_is_panel_visible();
         const ImVec4 browser_button_color = browser_open
             ? ImVec4(0.20f, 0.38f, 0.52f, 1.00f)
             : ImVec4(0.13f, 0.15f, 0.19f, 1.00f);
@@ -2439,7 +2666,7 @@ namespace
                                                     button_height)))
         {
 
-            if (browser_view_is_open()) browser_view_close();
+            if (browser_view_is_panel_visible()) browser_view_close();
             else browser_view_open();
         }
         ImGui::PopStyleColor(3);
@@ -2488,7 +2715,7 @@ namespace
                     vr_session_shutdown();
                 }
                 g_webxr_suspended = false;
-                if (browser_view_is_open())
+                if (browser_view_is_panel_visible())
                 {
 
                     browser_view_set_capture_visible(true);
@@ -3332,6 +3559,7 @@ static void draw_vr_ar_settings_popup(const ImVec2& button_max,
             ImGuiColorEditFlags_PickerHueWheel))
         {
 
+            g_chroma_key_settings.chroma_key_enabled = true;
             g_chroma_key_settings.sampled_color_count = 0;
             std::fill_n(g_chroma_key_settings.sampled_color_radii, 3, 0.0f);
             std::snprintf(g_vr_ar_sample_status, sizeof(g_vr_ar_sample_status),
@@ -3367,11 +3595,14 @@ static void draw_vr_ar_settings_popup(const ImVec2& button_max,
         }
 
         ImGui::Spacing();
-        
+
+        const float mode_button_width = std::max(0.0f,
+            (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f);
+
         if (!g_vr_ar_sample_mode_active)
         {
 
-            if (ImGui::Button("Select 3 background areas", ImVec2(-1.0f, 36.0f)))
+            if (ImGui::Button("Select 3 background areas", ImVec2(mode_button_width, 36.0f)))
             {
 
                 g_vr_ar_sample_mode_active = true;
@@ -3385,8 +3616,28 @@ static void draw_vr_ar_settings_popup(const ImVec2& button_max,
         else
         {
 
-            if (ImGui::Button("Cancel sampling", ImVec2(-1.0f, 36.0f)))
+            if (ImGui::Button("Cancel sampling", ImVec2(mode_button_width, 36.0f)))
                 ui_vr_ar_color_sampling_cancel();
+        }
+
+        ImGui::SameLine();
+        if (!g_chroma_key_settings.chroma_key_enabled)
+        {
+
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.12f, 0.48f, 0.24f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.16f, 0.58f, 0.30f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.10f, 0.40f, 0.20f, 1.0f));
+        }
+        const bool see_through_clicked = ImGui::Button("See Through", ImVec2(mode_button_width, 36.0f));
+        if (!g_chroma_key_settings.chroma_key_enabled) ImGui::PopStyleColor(3);
+        if (see_through_clicked)
+        {
+
+            if (g_vr_ar_sample_mode_active) ui_vr_ar_color_sampling_cancel();
+            g_chroma_key_settings.chroma_key_enabled = false;
+            g_chroma_key_settings.matte_preview = false;
+            std::snprintf(g_vr_ar_sample_status, sizeof(g_vr_ar_sample_status),
+                          "See Through is active. Select background areas or a key color to make colors inside the media transparent.");
         }
 
         ImGui::TextDisabled("%s", g_vr_ar_sample_status);
@@ -3777,12 +4028,25 @@ static void draw_playback_bar_body(GLFWwindow* window, char* status, size_t stat
     }
 
     const bool show_ar_button = g_drawing_vr_panel && video_format_vr_mode() && vr_session_is_initialized();
+    const ImageViewerState& image_state = image_viewer_get_state();
+    const std::wstring image_stem = image_state.path.stem().wstring();
+    const bool viewing_depth_output = _wcsicmp(image_state.path.extension().c_str(), L".png") == 0 &&
+        image_stem.size() >= 6 &&
+        _wcsicmp(image_stem.c_str() + image_stem.size() - 6, L"_depth") == 0;
+    const bool show_depth_button = g_drawing_vr_panel && vr_session_is_initialized() &&
+        (!video_loaded || image_state.loaded) && !viewing_depth_output &&
+        depth_installer_get_snapshot().installed;
+    const DepthInferenceSnapshot depth_state = depth_inference_get_snapshot();
     const float volume_group_width = ui_scale_for_current_context(22.0f + 7.0f + 112.0f + 8.0f + 38.0f);
     const float ar_button_width = show_ar_button ? 44.0f : 0.0f;
     const float ar_button_gap = show_ar_button ? 10.0f : 0.0f;
+    const float depth_button_width = show_depth_button ? 56.0f : 0.0f;
+    const float depth_button_gap = show_depth_button ? 8.0f : 0.0f;
+    const float depth_button_right_padding = show_depth_button ? 7.0f : 0.0f;
     const float playback_bar_top_y = ImGui::GetWindowPos().y;
     ImGui::SetCursorPos(ImVec2(ImGui::GetWindowContentRegionMax().x - volume_group_width -
-                               ar_button_width - ar_button_gap, row_y));
+                               ar_button_width - ar_button_gap - depth_button_width -
+                               depth_button_gap - depth_button_right_padding, row_y));
     if (draw_icon_button("##Mute", muted ? g_icons.mute : g_icons.speakers,
                          muted ? "M" : "S", ui_scale_for_current_context(28.0f)))
     {
@@ -3924,6 +4188,114 @@ static void draw_playback_bar_body(GLFWwindow* window, char* status, size_t stat
             draw_vr_ar_settings_popup(ar_button_max, playback_bar_top_y, status, status_size);
         }
     }
+
+    if (show_depth_button)
+    {
+
+        ImGui::SetCursorPos(ImVec2(ImGui::GetWindowContentRegionMax().x -
+            depth_button_width - depth_button_right_padding, row_y));
+        const bool depth_enabled = depth_state.enabled;
+        if (depth_enabled)
+        {
+
+            ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.12f, 0.48f, 0.24f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.16f, 0.58f, 0.30f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive,  ImVec4(0.10f, 0.40f, 0.20f, 1.0f));
+        }
+        else
+        {
+
+            ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.12f, 0.38f, 0.64f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.16f, 0.48f, 0.76f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive,  ImVec4(0.10f, 0.32f, 0.54f, 1.0f));
+        }
+
+        const bool depth_button_clicked = ImGui::Button("Depth",
+            ImVec2(depth_button_width, ui_scale_for_current_context(30.0f)));
+        ImGui::PopStyleColor(3);
+        if (depth_button_clicked)
+        {
+
+            if (depth_enabled)
+            {
+
+                depth_inference_set_enabled(false);
+                app_log("depth-inference", "Depth feature disabled manually from the VR master toggle");
+                manga_scene_renderer_close();
+            }
+            else
+            {
+
+                if (depth_inference_set_enabled(true))
+                {
+
+                    if (image_state.loaded &&
+                        !depth_inference_request(image_state.path,
+                            static_cast<unsigned int>(image_state.width),
+                            static_cast<unsigned int>(image_state.height)))
+                    {
+
+                        std::snprintf(status, status_size,
+                            "Depth Anything V2 could not queue the current image. Depth remains enabled.");
+                    }
+                    else if (!image_state.loaded)
+                    {
+
+                        std::snprintf(status, status_size, "Depth Anything V2 is loading and will be ready for the next image.");
+                    }
+                }
+                else
+                {
+
+                    std::snprintf(status, status_size, "Depth Anything V2 could not be started. Check the inference log.");
+                }
+            }
+        }
+        if (ImGui::IsItemHovered())
+        {
+
+            ImGui::SetTooltip("%s", depth_enabled
+                ? (depth_state.model_loading ? "Depth is enabled; the model is loading into GPU memory."
+                    : (depth_state.running ? "Depth is enabled; inference is running. Click to unload the model and return to the flat image."
+                        : "Depth is enabled; the model remains loaded in GPU memory. Click to unload it."))
+                : (image_state.loaded
+                    ? "Enable Depth Anything V2 for the current image. The original remains visible until its 2.5D result is ready."
+                    : "Preload Depth Anything V2 into GPU memory for the next image."));
+        }
+    }
+
+    if (g_drawing_vr_panel && manga_scene_renderer_has_scene())
+    {
+
+        ImGui::SetCursorPos(ImVec2(ui_scale_for_current_context(18.0f),
+            ImGui::GetWindowHeight() - ui_scale_for_current_context(34.0f)));
+        bool scene_enabled = manga_scene_renderer_is_enabled();
+        if (ImGui::Checkbox("2.5D depth layers", &scene_enabled))
+        {
+
+            manga_scene_renderer_set_enabled(scene_enabled);
+        }
+        ImGui::SameLine(ui_scale_for_current_context(205.0f));
+        float depth_strength = manga_scene_renderer_get_depth_strength();
+        ImGui::BeginDisabled(!scene_enabled);
+        ImGui::SetNextItemWidth(ui_scale_for_current_context(360.0f));
+        if (ImGui::SliderFloat("Depth strength", &depth_strength,
+                               0.0f, 0.30f, "%.2f m"))
+        {
+
+            manga_scene_renderer_set_depth_strength(depth_strength);
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!scene_enabled);
+        if (ImGui::Button("Flat image", ImVec2(ui_scale_for_current_context(108.0f),
+                                                ui_scale_for_current_context(24.0f))))
+        {
+
+            manga_scene_renderer_set_enabled(false);
+        }
+        ImGui::EndDisabled();
+    }
 }
 
 bool ui_vr_ar_color_sampling_active(void)
@@ -3985,6 +4357,7 @@ void ui_vr_ar_color_sampling_record(const float rgb[3], float color_radius)
     }
 
     g_chroma_key_settings.sampled_color_count = 3;
+    g_chroma_key_settings.chroma_key_enabled = true;
     
     for (int sample = 0; sample < 3; ++sample)
     {
@@ -4016,6 +4389,80 @@ void ui_vr_ar_color_sampling_record(const float rgb[3], float color_radius)
                   "Three background areas active. Similarity controls how far each tone reaches.");
 }
 
+bool ui_image_navigate(int direction)
+{
+
+    if (direction == 0)
+    {
+
+        return false;
+    }
+
+    const ImageViewerState& image_state = image_viewer_get_state();
+    if (!image_state.loaded || image_state.path.empty())
+    {
+
+        return false;
+    }
+
+    std::error_code error;
+    std::vector<std::filesystem::path> image_paths;
+    const std::filesystem::path directory = image_state.path.parent_path();
+    for (std::filesystem::directory_iterator it(
+             directory, std::filesystem::directory_options::skip_permission_denied, error),
+         end;
+         !error && it != end; it.increment(error))
+    {
+
+        std::error_code type_error;
+        if (!it->is_regular_file(type_error) || type_error || !is_image_file(it->path()) ||
+            is_generated_depth_image(it->path()))
+        {
+
+            continue;
+        }
+
+        image_paths.push_back(it->path());
+    }
+
+    if (image_paths.empty())
+    {
+
+        return false;
+    }
+
+    std::sort(image_paths.begin(), image_paths.end(),
+              [](const std::filesystem::path& a, const std::filesystem::path& b)
+              {
+
+                  return _wcsicmp(a.filename().c_str(), b.filename().c_str()) < 0;
+              });
+
+    const auto current = std::find_if(
+        image_paths.begin(), image_paths.end(),
+        [&image_state](const std::filesystem::path& path)
+        {
+
+            return _wcsicmp(path.c_str(), image_state.path.c_str()) == 0;
+        });
+    if (current == image_paths.end())
+    {
+
+        return false;
+    }
+
+    const auto target = direction < 0
+        ? (current == image_paths.begin() ? image_paths.end() : current - 1)
+        : (current + 1 == image_paths.end() ? image_paths.end() : current + 1);
+    if (target == image_paths.end())
+    {
+
+        return false;
+    }
+
+    return image_viewer_open(*target);
+}
+
 void ui_desktop_render(GLFWwindow* window)
 {
 
@@ -4027,7 +4474,7 @@ void ui_desktop_render(GLFWwindow* window)
 
         vr_session_shutdown();
         g_webxr_suspended = true;
-        if (browser_view_is_open())
+        if (browser_view_is_panel_visible())
         {
 
             browser_view_set_capture_visible(false);
@@ -4052,7 +4499,7 @@ void ui_desktop_render(GLFWwindow* window)
             video_format_set_vr_mode(false);
             app_log("webxr", "Could not restore Tri_Player OpenXR after WebXR: %s", failure);
         }
-        if (browser_view_is_open())
+        if (browser_view_is_panel_visible())
         {
 
             browser_view_set_capture_visible(true);
@@ -4066,6 +4513,32 @@ void ui_desktop_render(GLFWwindow* window)
     }
 
     g_main_window = window;
+
+    static bool previous_left_arrow_down = false;
+    static bool previous_right_arrow_down = false;
+    const bool left_arrow_down = window && glfwGetKey(window, GLFW_KEY_LEFT) == GLFW_PRESS;
+    const bool right_arrow_down = window && glfwGetKey(window, GLFW_KEY_RIGHT) == GLFW_PRESS;
+    const bool image_navigation_allowed =
+        window && glfwGetWindowAttrib(window, GLFW_FOCUSED) == GLFW_TRUE &&
+        image_viewer_get_state().loaded && !ImGui::GetIO().WantTextInput &&
+        !ImGui::GetIO().WantCaptureKeyboard && !ImGui::IsAnyItemActive() &&
+        !ImGui::IsAnyItemFocused();
+    if (image_navigation_allowed)
+    {
+
+        if (left_arrow_down && !previous_left_arrow_down)
+        {
+
+            ui_image_navigate(-1);
+        }
+        else if (right_arrow_down && !previous_right_arrow_down)
+        {
+
+            ui_image_navigate(1);
+        }
+    }
+    previous_left_arrow_down = left_arrow_down;
+    previous_right_arrow_down = right_arrow_down;
 
     sync_browser_fullscreen_window_decorations(window);
     update_desktop_fullscreen_cursor(window);
@@ -4124,7 +4597,7 @@ void ui_desktop_render(GLFWwindow* window)
     const float width = io.DisplaySize.x;
     const float height = io.DisplaySize.y;
 
-    if (browser_view_is_open() && browser_view_is_page_fullscreen() &&
+    if (browser_view_is_panel_visible() && browser_view_is_page_fullscreen() &&
         !vr_session_is_running())
     {
 
@@ -4195,7 +4668,22 @@ void ui_desktop_render(GLFWwindow* window)
     const ImVec2 viewport_min = viewport->Pos;
     const ImVec2 viewport_max(viewport->Pos.x + width, viewport->Pos.y + height);
     
-    if (video_loaded && player_state.video_texture != 0 && !vr_session_is_running())
+    const ImageViewerState& image_state = image_viewer_get_state();
+    if (image_state.loaded && image_state.texture != 0 && !vr_session_is_running())
+    {
+
+        const float image_scale = std::min(1.0f,
+            std::min(width / static_cast<float>(image_state.width),
+                     height / static_cast<float>(image_state.height)));
+        const ImVec2 image_size(image_state.width * image_scale,
+                                image_state.height * image_scale);
+        const ImVec2 image_min(viewport_min.x + (width - image_size.x) * 0.5f,
+                               viewport_min.y + (height - image_size.y) * 0.5f);
+        const ImVec2 image_max(image_min.x + image_size.x, image_min.y + image_size.y);
+        draw->AddImage((ImTextureID)(intptr_t)image_state.texture,
+                       image_min, image_max);
+    }
+    else if (video_loaded && player_state.video_texture != 0 && !vr_session_is_running())
     {
 
         draw->AddImage((ImTextureID)(intptr_t)player_state.video_texture,
@@ -4278,7 +4766,7 @@ void ui_desktop_render(GLFWwindow* window)
         }
     }
 
-    if (browser_view_is_open() && !vr_session_is_running())
+    if (browser_view_is_panel_visible() && !vr_session_is_running())
     {
 
         const float panel_top = top_height + ui_scale_for_current_context(6.0f);
@@ -4466,7 +4954,9 @@ static void draw_vr_explorer_overlay(float width)
     std::filesystem::path navigate_to;
     int remove_bookmark = -1;
 
-    ImGui::TextDisabled("Pull the trigger on a folder to enter it, or on a video to open it.");
+    ImGui::TextDisabled(g_explorer_images_mode
+        ? "Pull the trigger on a folder to enter it, or on an image to view it."
+        : "Pull the trigger on a folder to enter it, or on a video to open it.");
     ImGui::Spacing();
 
     const float sidebar_width = std::min(340.0f, std::max(300.0f, width * 0.22f));
@@ -4480,16 +4970,40 @@ static void draw_vr_explorer_overlay(float width)
     }
 
     ImGui::SameLine();
-    const std::string path_text = g_explorer_dir.empty()
+    std::string path_text = g_explorer_dir.empty()
         ? "Select a drive or saved folder"
         : to_utf8(g_explorer_dir.wstring());
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextWrapped("%s", path_text.c_str());
-    
+    const float explorer_controls_width = ui_scale_for_current_context(150.0f);
+    const float text_limit = ImGui::GetContentRegionAvail().x - explorer_controls_width -
+                            ImGui::GetStyle().ItemSpacing.x * 3.0f;
+    if (ImGui::CalcTextSize(path_text.c_str()).x > text_limit)
+    {
+
+        while (!path_text.empty() && ImGui::CalcTextSize(("..." + path_text).c_str()).x > text_limit)
+        {
+
+            size_t cut = 1;
+            while (cut < path_text.size() && (static_cast<unsigned char>(path_text[cut]) & 0xC0) == 0x80)
+            {
+
+                ++cut;
+            }
+            path_text.erase(0, cut);
+        }
+        path_text = "..." + path_text;
+    }
+    const ImVec2 text_origin = ImGui::GetCursorScreenPos();
+    ImGui::Dummy(ImVec2(std::max(0.0f, ImGui::GetContentRegionAvail().x - explorer_controls_width -
+                         ImGui::GetStyle().ItemSpacing.x), back_size));
+    ImGui::GetWindowDrawList()->AddText(
+        ImVec2(text_origin.x, text_origin.y + (back_size - ImGui::GetTextLineHeight()) * 0.5f),
+        ImGui::GetColorU32(g_explorer_dir.empty() ? ImGuiCol_TextDisabled : ImGuiCol_Text),
+        path_text.c_str());
+
     if (!g_explorer_dir.empty())
     {
 
-        ImGui::SameLine();
+        ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - explorer_controls_width);
         const bool saved = find_bookmark(g_explorer_dir) >= 0;
         
         if (draw_icon_button("##VRExplorerBookmark", saved ? g_icons.bookmarked : g_icons.bookmark_off,
@@ -4503,6 +5017,65 @@ static void draw_vr_explorer_overlay(float width)
         {
 
             ImGui::SetTooltip(saved ? "Remove saved folder" : "Save this folder");
+        }
+
+        ImGui::SameLine();
+        const bool previous_images_mode = g_explorer_images_mode;
+        const float images_button_width = ui_scale_for_current_context(84.0f);
+        const ImVec2 images_button_pos = ImGui::GetCursorScreenPos();
+        const ImVec4 images_button_color = g_explorer_images_mode
+            ? ImVec4(0.20f, 0.38f, 0.52f, 1.00f)
+            : ImVec4(0.13f, 0.15f, 0.19f, 1.00f);
+        const ImVec4 images_button_hovered_color = g_explorer_images_mode
+            ? ImVec4(0.24f, 0.46f, 0.62f, 1.00f)
+            : ImVec4(0.19f, 0.23f, 0.29f, 1.00f);
+        const ImVec4 images_button_active_color = g_explorer_images_mode
+            ? ImVec4(0.16f, 0.32f, 0.44f, 1.00f)
+            : ImVec4(0.22f, 0.27f, 0.34f, 1.00f);
+        ImGui::PushStyleColor(ImGuiCol_Button, images_button_color);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, images_button_hovered_color);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, images_button_active_color);
+        if (ImGui::Button("##VRExplorerImagesMode", ImVec2(images_button_width, back_size)))
+        {
+
+            g_explorer_images_mode = !g_explorer_images_mode;
+        }
+        ImGui::PopStyleColor(3);
+
+        const ImVec2 images_text_size = ImGui::CalcTextSize("Images");
+        ImGui::GetWindowDrawList()->AddText(
+            ImVec2(images_button_pos.x + (images_button_width - images_text_size.x) * 0.5f,
+                images_button_pos.y + (back_size - images_text_size.y) * 0.5f),
+            ImGui::GetColorU32(ImGuiCol_Text), "Images");
+
+        if (!g_explorer_images_mode && g_explorer_directory_has_images)
+        {
+
+            ImDrawList* draw_list = ImGui::GetWindowDrawList();
+            const ImVec2 warning_center(
+                images_button_pos.x + images_button_width - ui_scale_for_current_context(2.0f),
+                images_button_pos.y + ui_scale_for_current_context(2.0f));
+            const float warning_radius = ui_scale_for_current_context(6.0f);
+            draw_list->AddCircleFilled(warning_center, warning_radius, IM_COL32(245, 190, 55, 255));
+            const ImVec2 warning_text_size = ImGui::CalcTextSize("!");
+            draw_list->AddText(ImVec2(warning_center.x - warning_text_size.x * 0.5f,
+                                    warning_center.y - warning_text_size.y * 0.5f - ui_scale_for_current_context(0.5f)),
+                            IM_COL32(35, 29, 16, 255), "!");
+        }
+
+        if (ImGui::IsItemHovered())
+        {
+
+            ImGui::SetTooltip(!g_explorer_images_mode && g_explorer_directory_has_images
+                ? "Images are in this folder but hidden. Enable Images to view them."
+                : (g_explorer_images_mode ? "Show images in this folder" : "Show videos in this folder"));
+        }
+
+        if (previous_images_mode != g_explorer_images_mode)
+        {
+
+            const std::filesystem::path current_directory = g_explorer_dir;
+            open_explorer_directory(current_directory);
         }
     }
     ImGui::Separator();
@@ -4654,7 +5227,9 @@ static void draw_vr_explorer_overlay(float width)
     else if (g_explorer_entries.empty())
     {
 
-        ImGui::TextDisabled("No folders or supported video files in this location.");
+        ImGui::TextDisabled(g_explorer_images_mode
+            ? "No folders or supported image files in this location."
+            : "No folders or supported video files in this location.");
     }
     else
     {
@@ -4693,13 +5268,30 @@ static void draw_vr_explorer_overlay(float width)
                     navigate = true;
                     navigate_to = entry.path;
                 }
-                else if (media_player_get_state().available && media_player_open(entry.path))
+                else
                 {
 
-                    script_playback_load_for_video(entry.path);
-                    video_format_on_file_opened(entry.path);
-                    apply_cached_thumbnail_analysis(entry.path);
-                    g_vr_panel_page = VrPanelPage::Closed;
+                    const bool opened = entry.is_image
+                        ? image_viewer_open(entry.path)
+                        : (media_player_get_state().available && media_player_open(entry.path));
+                    if (opened)
+                    {
+
+                        if (entry.is_image)
+                        {
+
+                            media_player_stop();
+                        }
+                        else
+                        {
+
+                            image_viewer_close();
+                            script_playback_load_for_video(entry.path);
+                            video_format_on_file_opened(entry.path);
+                            apply_cached_thumbnail_analysis(entry.path);
+                        }
+                        g_vr_panel_page = VrPanelPage::Closed;
+                    }
                 }
             }
 
@@ -4825,7 +5417,7 @@ static void draw_vr_docked_header_contents(float header_scale)
         if (ImGui::Button("Back to Main Menu", ImVec2(170.0f * header_scale, 38.0f * header_scale)))
         {
 
-            if (in_browser) browser_view_close();
+            if (in_browser) browser_view_hide();
             g_vr_panel_page = VrPanelPage::MainMenu;
         }
     }
@@ -4840,7 +5432,7 @@ static void draw_vr_docked_header_contents(float header_scale)
     if (ImGui::Button("Close", ImVec2(82.0f * header_scale, 38.0f * header_scale)))
     {
 
-        if (in_browser) browser_view_close();
+        if (in_browser) browser_view_hide();
         g_vr_panel_page = VrPanelPage::Closed;
     }
 
@@ -4956,7 +5548,7 @@ void ui_vr_panel_draw(float width, float height)
         return;
     }
 
-    const float bar_height = 142.0f;
+    const float bar_height = manga_scene_renderer_has_scene() ? 184.0f : 142.0f;
     const float bar_width = std::min(width - 40.0f, 1500.0f);
     const float bar_x = (width - bar_width) * 0.5f;
     const float bar_y = height - bar_height - 30.0f;

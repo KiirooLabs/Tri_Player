@@ -3,7 +3,7 @@
  *
  * Manages the connection to the dedicated Chrome debugging endpoint and sends
  * browser commands for navigation, page state, viewport sizing, mouse/keyboard
- * input, focused text fields, and screencast control.
+ * input, webpage image inspection, focused text fields, and screencast control.
  *
  * Notes:
  * - Discovery, HTTP requests, and WebSocket communication run asynchronously
@@ -36,6 +36,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <mutex>
 #include <queue>
 #include <string>
@@ -101,9 +102,28 @@ namespace
 
     std::string g_main_frame_origin;
 
+    std::string g_main_frame_id;
+
+    std::atomic<bool> g_page_image_inspection_in_flight{false};
+
     std::unordered_map<std::string, std::string> g_frame_origins;
 
     std::unordered_map<std::string, std::string> g_network_request_urls;
+
+    struct NetworkImageResponse
+    {
+        std::string request_id;
+        std::string session_id;
+        std::string mime_type;
+        int status_code = 0;
+        bool complete = false;
+        std::uint64_t sequence = 0;
+    };
+
+    std::mutex g_network_image_responses_mutex;
+    std::unordered_map<std::string, NetworkImageResponse> g_network_image_responses_by_url;
+    std::unordered_map<std::string, std::string> g_network_image_request_urls;
+    std::uint64_t g_network_image_response_sequence = 0;
 
     std::unordered_set<std::string> g_fullscreen_permission_pairs;
 
@@ -212,6 +232,131 @@ namespace
         const size_t path_begin = url.find('/', authority_begin);
         const size_t query_begin = url.find_first_of("?#", path_begin == std::string::npos ? url.size() : path_begin);
         return url.substr(0, query_begin == std::string::npos ? std::string::npos : query_begin);
+    }
+
+    std::string diagnostic_image_url(const std::string& url)
+    {
+
+        if (url.rfind("data:", 0) == 0)
+        {
+
+            return "data-image";
+        }
+
+        std::string result = diagnostic_url(url);
+        if (result.size() > 150)
+        {
+
+            result.resize(147);
+            result += "...";
+        }
+        return result;
+    }
+
+    std::string image_resource_url_key(const std::string& url)
+    {
+
+        const std::size_t fragment = url.find('#');
+        return url.substr(0, fragment == std::string::npos ? std::string::npos : fragment);
+    }
+
+    bool decode_base64_payload(const std::string& encoded,
+                               std::vector<std::uint8_t>& decoded)
+    {
+
+        static const std::string alphabet =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::uint32_t accumulator = 0;
+        int bits_collected = 0;
+        bool padding_started = false;
+        decoded.clear();
+        decoded.reserve((encoded.size() / 4) * 3);
+
+        for (unsigned char character : encoded)
+        {
+
+            if (std::isspace(character))
+            {
+
+                continue;
+            }
+            if (character == '=')
+            {
+
+                padding_started = true;
+                continue;
+            }
+            if (padding_started)
+            {
+
+                return false;
+            }
+
+            const std::size_t value = alphabet.find(static_cast<char>(character));
+            if (value == std::string::npos)
+            {
+
+                return false;
+            }
+
+            accumulator = (accumulator << 6) | static_cast<std::uint32_t>(value);
+            bits_collected += 6;
+            if (bits_collected >= 8)
+            {
+
+                bits_collected -= 8;
+                decoded.push_back(static_cast<std::uint8_t>(
+                    (accumulator >> bits_collected) & 0xffu));
+            }
+        }
+
+        return !decoded.empty() && bits_collected < 6;
+    }
+
+    std::string page_image_fetch_expression(const std::string& image_url,
+                                            std::size_t dom_index)
+    {
+
+        std::string source_expression;
+        if (image_url.rfind("data:", 0) == 0)
+        {
+
+            const std::string prefix = image_url.substr(0, std::min<std::size_t>(96, image_url.size()));
+            const std::string suffix = image_url.size() > 96
+                ? image_url.substr(image_url.size() - 96) : image_url;
+            source_expression =
+                "const image = document.images[" + std::to_string(dom_index) + "];"
+                "const sources = image ? [image.currentSrc, image.src, image.getAttribute('data-src'), image.getAttribute('data-original')] : [];"
+                "const source = sources.find(value => value && value.length === " + std::to_string(image_url.size()) +
+                " && value.startsWith(" + Json(prefix).dump() + ")"
+                " && value.endsWith(" + Json(suffix).dump() + ")) || '';"
+                "if (!source) throw new Error('The inspected data image is no longer at the selected DOM position');";
+        }
+        else
+        {
+
+            source_expression = "const source = " + Json(image_url).dump() + ";";
+        }
+
+        return "(async () => {"
+            + source_expression +
+            "try {"
+            "const response = await fetch(source);"
+            "if (!response.ok) throw new Error('Image fetch returned HTTP ' + response.status);"
+            "const blob = await response.blob();"
+            "const buffer = await blob.arrayBuffer();"
+            "const bytes = new Uint8Array(buffer);"
+            "if (bytes.length > 33554432) throw new Error('Image exceeds the 32 MiB page-context extraction limit');"
+            "const chunks = [];"
+            "for (let offset = 0; offset < bytes.length; offset += 32768) {"
+            "chunks.push(String.fromCharCode(...bytes.subarray(offset, offset + 32768)));"
+            "}"
+            "return {ok: true, mimeType: blob.type || response.headers.get('content-type') || '',"
+            "base64: btoa(chunks.join('')), byteLength: bytes.length};"
+            "} catch (error) {"
+            "return {ok: false, error: String(error && error.message ? error.message : error)};"
+            "}"
+            "})()";
     }
 
     bool is_cloudflare_url(const std::string& url)
@@ -1102,6 +1247,449 @@ namespace
         }
     }
 
+    const char* kPageImageInspectionExpression = R"JS((() => {
+        const viewportWidth = window.innerWidth || document.documentElement.clientWidth || 0;
+        const viewportHeight = window.innerHeight || document.documentElement.clientHeight || 0;
+        const absoluteUrl = value => {
+            if (!value) return "";
+            try { return new URL(value, document.baseURI).href; }
+            catch (_) { return String(value); }
+        };
+        const images = Array.from(document.images || []);
+        const candidates = images.map((img, index) => {
+            const rect = img.getBoundingClientRect();
+            const currentSrc = img.currentSrc || "";
+            const src = img.getAttribute("src") || "";
+            const lazyNames = ["data-src", "data-original", "data-lazy-src", "data-url"];
+            let lazySrc = "";
+            for (const name of lazyNames) {
+                const value = img.getAttribute(name);
+                if (value) { lazySrc = value; break; }
+            }
+            const imageSrcset = img.getAttribute("srcset") || "";
+            const dataSrcset = img.getAttribute("data-srcset") || "";
+            const pictureSources = img.parentElement && img.parentElement.tagName === "PICTURE"
+                ? Array.from(img.parentElement.querySelectorAll("source[srcset]"))
+                    .map(source => source.getAttribute("srcset") || "")
+                : [];
+            const pictureSrcset = pictureSources.find(value => !!value) || "";
+            const srcset = imageSrcset || dataSrcset || pictureSrcset;
+            const imageLoaded = img.complete && img.naturalWidth > 1 && img.naturalHeight > 1;
+            let sourceType = "none";
+            let selectedSource = "";
+            if (imageLoaded && currentSrc) {
+                sourceType = "currentSrc";
+                selectedSource = currentSrc;
+            } else if (imageLoaded && src) {
+                sourceType = "src";
+                selectedSource = src;
+            } else if (lazySrc) {
+                sourceType = "lazy-src-pending";
+            } else if (srcset) {
+                sourceType = pictureSrcset && srcset === pictureSrcset
+                    ? "picture-srcset-pending" : "srcset-pending";
+            } else if (currentSrc) {
+                sourceType = "currentSrc-pending";
+            } else if (src) {
+                sourceType = "src-pending";
+            }
+            let cssVisible = rect.width > 0 && rect.height > 0;
+            let ancestor = img;
+            while (ancestor && cssVisible) {
+                const style = window.getComputedStyle(ancestor);
+                const opacity = Number.parseFloat(style.opacity || "1");
+                if (style.display === "none" || style.visibility === "hidden" ||
+                    style.visibility === "collapse" || style.contentVisibility === "hidden" ||
+                    (!Number.isNaN(opacity) && opacity <= 0)) {
+                    cssVisible = false;
+                }
+                ancestor = ancestor.parentElement;
+            }
+            const inViewport = cssVisible && rect.bottom > 0 && rect.right > 0 &&
+                rect.top < viewportHeight && rect.left < viewportWidth;
+            const lazy = img.loading === "lazy" || !!lazySrc || !!dataSrcset;
+            return {
+                domIndex: index,
+                currentSrc: absoluteUrl(currentSrc),
+                src: absoluteUrl(src),
+                lazySrc: absoluteUrl(lazySrc),
+                srcset: srcset,
+                selectedSrc: absoluteUrl(selectedSource),
+                sourceType: sourceType,
+                alt: img.getAttribute("alt") || "",
+                title: img.getAttribute("title") || "",
+                className: typeof img.className === "string" ? img.className : "",
+                elementId: img.id || "",
+                naturalWidth: img.naturalWidth || 0,
+                naturalHeight: img.naturalHeight || 0,
+                displayedWidth: rect.width || 0,
+                displayedHeight: rect.height || 0,
+                positionX: rect.left || 0,
+                positionY: rect.top || 0,
+                visible: cssVisible,
+                inViewport: inViewport,
+                complete: !!img.complete,
+                lazy: lazy
+            };
+        });
+        return {
+            pageUrl: location.href,
+            pageTitle: document.title || "",
+            viewportWidth: viewportWidth,
+            viewportHeight: viewportHeight,
+            imageElementCount: images.length,
+            candidates: candidates
+        };
+    })())JS";
+
+    std::string lower_ascii(std::string value)
+    {
+
+        std::transform(value.begin(), value.end(), value.begin(),
+            [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+        return value;
+    }
+
+    bool contains_any(const std::string& value, const std::initializer_list<const char*>& terms)
+    {
+
+        for (const char* term : terms)
+        {
+
+            if (value.find(term) != std::string::npos)
+            {
+
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void rank_page_image_candidate(CdpPageImageCandidate& candidate,
+                                   int viewport_width, int viewport_height)
+    {
+
+        int score = 0;
+        std::vector<std::string> reasons;
+        std::string searchable = lower_ascii(candidate.selected_src + " " + candidate.alt + " " +
+            candidate.title + " " + candidate.class_name + " " + candidate.element_id);
+        const double displayed_area = candidate.displayed_width * candidate.displayed_height;
+        const double natural_area = static_cast<double>(candidate.natural_width) *
+            static_cast<double>(candidate.natural_height);
+        const double aspect_ratio = candidate.natural_height > 0
+            ? static_cast<double>(candidate.natural_width) / candidate.natural_height : 0.0;
+
+        if (candidate.selected_src.empty())
+        {
+
+            score -= 45;
+            reasons.emplace_back("no usable image URL");
+        }
+        else
+        {
+
+            score += 4;
+            reasons.emplace_back("image URL available");
+        }
+
+        if (candidate.visible)
+        {
+
+            score += 5;
+            reasons.emplace_back("CSS-visible");
+        }
+        else
+        {
+
+            score -= 15;
+            reasons.emplace_back("hidden or zero-sized element");
+        }
+
+        if (candidate.in_viewport)
+        {
+
+            score += 18;
+            reasons.emplace_back("intersects viewport");
+        }
+        else if (candidate.visible)
+        {
+
+            score -= 4;
+            reasons.emplace_back("outside viewport");
+        }
+
+        if (displayed_area >= 180000.0)
+        {
+
+            score += 23;
+            reasons.emplace_back("large displayed area");
+        }
+        else if (displayed_area >= 80000.0)
+        {
+
+            score += 17;
+            reasons.emplace_back("substantial displayed area");
+        }
+        else if (displayed_area >= 30000.0)
+        {
+
+            score += 10;
+            reasons.emplace_back("medium displayed area");
+        }
+        else if (displayed_area >= 8000.0)
+        {
+
+            score += 3;
+            reasons.emplace_back("small displayed area");
+        }
+        else
+        {
+
+            score -= 10;
+            reasons.emplace_back("very small displayed area");
+        }
+
+        if (natural_area >= 1600000.0)
+        {
+
+            score += 20;
+            reasons.emplace_back("very high natural resolution");
+        }
+        else if (natural_area >= 700000.0)
+        {
+
+            score += 15;
+            reasons.emplace_back("high natural resolution");
+        }
+        else if (natural_area >= 250000.0)
+        {
+
+            score += 10;
+            reasons.emplace_back("useful natural resolution");
+        }
+        else if (natural_area >= 100000.0)
+        {
+
+            score += 5;
+            reasons.emplace_back("moderate natural resolution");
+        }
+        else if (natural_area == 0.0)
+        {
+
+            score -= 7;
+            reasons.emplace_back(candidate.lazy ? "lazy source not loaded yet" : "natural dimensions unavailable");
+        }
+        else
+        {
+
+            score -= 5;
+            reasons.emplace_back("low natural resolution");
+        }
+
+        if (candidate.natural_height >= 900)
+        {
+
+            score += 9;
+            reasons.emplace_back("tall page dimensions");
+        }
+        else if (candidate.natural_height >= 600)
+        {
+
+            score += 5;
+            reasons.emplace_back("page-like height");
+        }
+        else if (candidate.natural_height > 0 && candidate.natural_height < 220)
+        {
+
+            score -= 8;
+            reasons.emplace_back("short image height");
+        }
+
+        if (aspect_ratio >= 0.45 && aspect_ratio <= 0.88)
+        {
+
+            score += 16;
+            reasons.emplace_back("portrait page aspect ratio");
+        }
+        else if (aspect_ratio > 0.88 && aspect_ratio <= 1.12)
+        {
+
+            score += 7;
+            reasons.emplace_back("near-square page aspect ratio");
+        }
+        else if (aspect_ratio >= 1.35 && natural_area >= 250000.0)
+        {
+
+            score += 4;
+            reasons.emplace_back("large spread-like aspect ratio");
+        }
+        else if (aspect_ratio > 0.0 && aspect_ratio < 0.28)
+        {
+
+            score -= 8;
+            reasons.emplace_back("extremely narrow aspect ratio");
+        }
+
+        if (viewport_width > 0 && candidate.displayed_width >= viewport_width * 0.35)
+        {
+
+            score += 5;
+            reasons.emplace_back("occupies substantial viewport width");
+        }
+        if (viewport_height > 0 && candidate.displayed_height >= viewport_height * 0.45)
+        {
+
+            score += 5;
+            reasons.emplace_back("occupies substantial viewport height");
+        }
+        if (viewport_width > 0 && candidate.displayed_width > 0.0 &&
+            candidate.position_x + candidate.displayed_width * 0.5 >= viewport_width * 0.15 &&
+            candidate.position_x + candidate.displayed_width * 0.5 <= viewport_width * 0.85)
+        {
+
+            score += 3;
+            reasons.emplace_back("horizontally central placement");
+        }
+
+        if (contains_any(searchable, {"manga", "comic", "chapter", "reader"}))
+        {
+
+            score += 5;
+            reasons.emplace_back("manga or reader-related metadata");
+        }
+        if (contains_any(searchable, {"page"}))
+        {
+
+            score += 3;
+            reasons.emplace_back("page-related metadata");
+        }
+        if (contains_any(searchable, {"logo", "advert", "sponsor", "banner"}))
+        {
+
+            score -= 28;
+            reasons.emplace_back("logo, banner, or advertising metadata");
+        }
+        if (contains_any(searchable, {"thumbnail", "thumb", "avatar", "icon", "sprite"}))
+        {
+
+            score -= 22;
+            reasons.emplace_back("thumbnail, avatar, icon, or sprite metadata");
+        }
+        if (contains_any(searchable, {"navigation", "navbar", "menu-icon"}))
+        {
+
+            score -= 12;
+            reasons.emplace_back("navigation-related metadata");
+        }
+        if (candidate.selected_src.rfind("data:image/svg+xml", 0) == 0 && natural_area < 250000.0)
+        {
+
+            score -= 12;
+            reasons.emplace_back("small SVG image");
+        }
+        if (candidate.lazy && natural_area == 0.0 && !candidate.selected_src.empty())
+        {
+
+            score += 2;
+            reasons.emplace_back("lazy-load source discovered");
+        }
+
+        candidate.score = std::clamp(score, -100, 100);
+        const bool image_loaded = candidate.complete && candidate.natural_width > 1 &&
+            candidate.natural_height > 1;
+        candidate.accepted = image_loaded && !candidate.selected_src.empty() && candidate.score >= 25;
+        if (!image_loaded)
+        {
+
+            reasons.emplace_back("image is incomplete or has no decoded dimensions; lazy placeholders are not selectable");
+        }
+        if (!candidate.accepted && image_loaded)
+        {
+
+            reasons.emplace_back("below primary manga-page confidence threshold");
+        }
+        for (const std::string& reason : reasons)
+        {
+
+            if (!candidate.ranking_reason.empty())
+            {
+
+                candidate.ranking_reason += "; ";
+            }
+            candidate.ranking_reason += reason;
+        }
+    }
+
+    void parse_page_image_candidate(const Json& item, CdpPageImageCandidate& candidate)
+    {
+
+        candidate.dom_index = item.value("domIndex", static_cast<std::size_t>(0));
+        candidate.current_src = item.value("currentSrc", std::string{});
+        candidate.src = item.value("src", std::string{});
+        candidate.lazy_src = item.value("lazySrc", std::string{});
+        candidate.srcset = item.value("srcset", std::string{});
+        candidate.selected_src = item.value("selectedSrc", std::string{});
+        candidate.source_type = item.value("sourceType", std::string{});
+        candidate.alt = item.value("alt", std::string{});
+        candidate.title = item.value("title", std::string{});
+        candidate.class_name = item.value("className", std::string{});
+        candidate.element_id = item.value("elementId", std::string{});
+        candidate.natural_width = item.value("naturalWidth", 0);
+        candidate.natural_height = item.value("naturalHeight", 0);
+        candidate.displayed_width = item.value("displayedWidth", 0.0);
+        candidate.displayed_height = item.value("displayedHeight", 0.0);
+        candidate.position_x = item.value("positionX", 0.0);
+        candidate.position_y = item.value("positionY", 0.0);
+        candidate.visible = item.value("visible", false);
+        candidate.in_viewport = item.value("inViewport", false);
+        candidate.complete = item.value("complete", false);
+        candidate.lazy = item.value("lazy", false);
+    }
+
+    void log_page_image_inspection(const CdpPageImageInspection& inspection)
+    {
+
+        app_log("browser-manga-detect", "Inspection complete page=%s images=%zu candidates=%zu viewport=%dx%d",
+                diagnostic_url(inspection.page_url).c_str(), inspection.image_element_count,
+                inspection.candidates.size(), inspection.viewport_width, inspection.viewport_height);
+
+        for (const CdpPageImageCandidate& candidate : inspection.candidates)
+        {
+
+            const std::string pending_source = candidate.selected_src.empty()
+                ? (!candidate.lazy_src.empty() ? candidate.lazy_src :
+                    (!candidate.current_src.empty() ? candidate.current_src : candidate.src))
+                : candidate.selected_src;
+            const std::string image_url = diagnostic_image_url(pending_source);
+            app_log("browser-image-candidate",
+                "dom=%zu %s%s url=%s source=%s natural=%dx%d displayed=%.0fx%.0f position=%.0f,%.0f visible=%d viewport=%d complete=%d lazy=%d score=%d reason=%s",
+                candidate.dom_index, candidate.accepted ? "accepted" : "rejected",
+                candidate.selected ? "/selected" : "", image_url.c_str(),
+                candidate.source_type.c_str(), candidate.natural_width, candidate.natural_height,
+                candidate.displayed_width, candidate.displayed_height, candidate.position_x,
+                candidate.position_y, candidate.visible ? 1 : 0, candidate.in_viewport ? 1 : 0,
+                candidate.complete ? 1 : 0, candidate.lazy ? 1 : 0, candidate.score,
+                candidate.ranking_reason.c_str());
+        }
+
+        if (inspection.selected_index >= 0 &&
+            static_cast<std::size_t>(inspection.selected_index) < inspection.candidates.size())
+        {
+
+            const CdpPageImageCandidate& selected = inspection.candidates[inspection.selected_index];
+            app_log("browser-image-select", "Selected dom=%zu score=%d url=%s reason=%s",
+                    selected.dom_index, selected.score, diagnostic_image_url(selected.selected_src).c_str(),
+                    inspection.selection_reason.c_str());
+        }
+        else
+        {
+
+            app_log("browser-image-select", "No primary manga-page candidate selected: %s",
+                    inspection.error.empty() ? "all candidates were below the confidence threshold" :
+                    inspection.error.c_str());
+        }
+    }
+
     void handle_response_or_event(const Json& message)
     {
 
@@ -1170,12 +1758,66 @@ namespace
 
             const Json params = message.value("params", Json::object());
             const Json response = params.value("response", Json::object());
+            const std::string request_id = params.value("requestId", "");
             const std::string url = response.value("url", "");
-            const int status = response.value("status", 0);
+            const std::string mime_type = response.value("mimeType", "");
+            const std::string resource_type = params.value("type", "");
+            const int status = static_cast<int>(response.value("status", 0.0));
             if (!url.empty() && (status >= 400 || is_cloudflare_url(url)))
             {
 
                 app_log("cdp", "Network response %d: %s", status, diagnostic_url(url).c_str());
+            }
+
+            const std::string frame_id = params.value("frameId", std::string{});
+            if (!request_id.empty() && !url.empty() &&
+                (frame_id.empty() || frame_id == g_main_frame_id) &&
+                (resource_type == "Image" || mime_type.rfind("image/", 0) == 0))
+            {
+
+                std::string session_id = message.value("sessionId", std::string{});
+                if (session_id.empty())
+                {
+
+                    session_id = current_session_id();
+                }
+
+                const std::string resource_key = image_resource_url_key(url);
+                std::lock_guard<std::mutex> lock(g_network_image_responses_mutex);
+                const auto existing = g_network_image_responses_by_url.find(resource_key);
+                if (existing != g_network_image_responses_by_url.end())
+                {
+
+                    g_network_image_request_urls.erase(existing->second.request_id);
+                }
+
+                NetworkImageResponse image_response;
+                image_response.request_id = request_id;
+                image_response.session_id = session_id;
+                image_response.mime_type = mime_type;
+                image_response.status_code = status;
+                image_response.sequence = ++g_network_image_response_sequence;
+                g_network_image_responses_by_url[resource_key] = std::move(image_response);
+                g_network_image_request_urls[request_id] = resource_key;
+
+                while (g_network_image_responses_by_url.size() > 512)
+                {
+
+                    const auto oldest = std::min_element(g_network_image_responses_by_url.begin(),
+                        g_network_image_responses_by_url.end(),
+                        [](const auto& left, const auto& right)
+                        {
+
+                            return left.second.sequence < right.second.sequence;
+                        });
+                    if (oldest == g_network_image_responses_by_url.end())
+                    {
+
+                        break;
+                    }
+                    g_network_image_request_urls.erase(oldest->second.request_id);
+                    g_network_image_responses_by_url.erase(oldest);
+                }
             }
         }
         else if (method == "Network.loadingFailed")
@@ -1193,6 +1835,23 @@ namespace
             {
 
                 g_network_request_urls.erase(request);
+            }
+            {
+
+                std::lock_guard<std::mutex> lock(g_network_image_responses_mutex);
+                const auto image_request = g_network_image_request_urls.find(request_id);
+                if (image_request != g_network_image_request_urls.end())
+                {
+
+                    const auto image_response = g_network_image_responses_by_url.find(image_request->second);
+                    if (image_response != g_network_image_responses_by_url.end() &&
+                        image_response->second.request_id == request_id)
+                    {
+
+                        g_network_image_responses_by_url.erase(image_response);
+                    }
+                    g_network_image_request_urls.erase(image_request);
+                }
             }
         }
         else if (method == "Network.requestWillBeSentExtraInfo" ||
@@ -1234,6 +1893,20 @@ namespace
 
             const std::string request_id = message.value("params", Json::object()).value("requestId", "");
             g_network_request_urls.erase(request_id);
+            std::lock_guard<std::mutex> lock(g_network_image_responses_mutex);
+            const auto image_request = g_network_image_request_urls.find(request_id);
+            if (image_request != g_network_image_request_urls.end())
+            {
+
+                const auto image_response = g_network_image_responses_by_url.find(image_request->second);
+                if (image_response != g_network_image_responses_by_url.end() &&
+                    image_response->second.request_id == request_id)
+                {
+
+                    image_response->second.complete = true;
+                }
+                g_network_image_request_urls.erase(image_request);
+            }
         }
         else if (method == "Target.targetCreated")
         {
@@ -1376,8 +2049,11 @@ namespace
 
                     g_loading.store(true);
                     g_main_frame_origin = frame_origin;
+                    g_main_frame_id = frame_id;
                     g_frame_origins.clear();
                     g_frame_origins[frame_id] = frame_origin;
+                    app_log("browser-page-change", "Main-frame navigation url=%s",
+                            diagnostic_url(frame_url).c_str());
 
                     queue_fullscreen_permission(frame_origin);
                     queue_webxr_permissions(frame_origin);
@@ -1398,6 +2074,21 @@ namespace
                         queue_webxr_permissions(parent_origin, frame_origin);
                     }
                 }
+            }
+        }
+        else if (method == "Page.navigatedWithinDocument")
+        {
+
+            const Json params = message.value("params", Json::object());
+            const std::string frame_id = params.value("frameId", std::string{});
+            const std::string frame_url = params.value("url", std::string{});
+            if (!frame_id.empty() && frame_id == g_main_frame_id && !frame_url.empty())
+            {
+
+                browser_view_set_current_url(frame_url.c_str());
+                app_log("browser-page-change", "Main-frame same-document navigation url=%s type=%s",
+                        diagnostic_url(frame_url).c_str(),
+                        params.value("navigationType", std::string{"unknown"}).c_str());
             }
         }
         else if (method == "Page.frameResized")
@@ -1762,14 +2453,30 @@ namespace
                                 g_loading.store(false);
                                 g_capture_start_attempted.store(false);
 
-                                queue_command("Network.enable", Json::object(), session_id,
-                                    [](const Json& network_response)
+                                queue_command("Network.enable",
+                                    Json{{"maxTotalBufferSize", 128 * 1024 * 1024},
+                                         {"maxResourceBufferSize", 32 * 1024 * 1024}}, session_id,
+                                    [session_id](const Json& network_response)
                                     {
 
                                         if (network_response.contains("error"))
                                         {
 
-                                            app_log("cdp", "Could not enable Network diagnostics");
+                                            app_log("cdp", "Configured Network response buffering is unavailable; retrying default Network.enable");
+                                            if (queue_command("Network.enable", Json::object(), session_id,
+                                                [](const Json& fallback_response)
+                                                {
+
+                                                    if (fallback_response.contains("error"))
+                                                    {
+
+                                                        app_log("cdp", "Could not enable Network diagnostics");
+                                                    }
+                                                }) == 0)
+                                            {
+
+                                                app_log("cdp", "Could not queue the fallback Network.enable command");
+                                            }
                                         }
                                     });
 
@@ -1818,7 +2525,7 @@ namespace
                                 cdp_client_set_capture_size(g_capture_max_width.load(),
                                                             g_capture_max_height.load());
                                 set_status("Connected to Chrome. Waiting for the Browser panel to request live page capture...");
-                                if (browser_view_is_open())
+                                if (browser_view_is_panel_visible())
                                 {
 
                                     cdp_client_set_screencast_active(true);
@@ -2095,8 +2802,17 @@ namespace
             g_session_id.clear();
             g_target_id.clear();
             g_page_targets_seen_before_primary.clear();
+            g_main_frame_id.clear();
         }
 
+        g_page_image_inspection_in_flight.store(false);
+        {
+
+            std::lock_guard<std::mutex> lock(g_network_image_responses_mutex);
+            g_network_image_responses_by_url.clear();
+            g_network_image_request_urls.clear();
+            g_network_image_response_sequence = 0;
+        }
         g_running.store(false);
     }
 }
@@ -2123,6 +2839,7 @@ bool cdp_client_start(const std::wstring& profile_directory)
         g_session_id.clear();
         g_target_id.clear();
         g_page_targets_seen_before_primary.clear();
+        g_main_frame_id.clear();
         g_next_id = 1;
     }
 
@@ -2135,10 +2852,359 @@ bool cdp_client_start(const std::wstring& profile_directory)
     g_capture_start_attempted.store(false);
     g_socket_ended.store(false);
     g_webxr_events.store(0);
+    g_page_image_inspection_in_flight.store(false);
+    {
+
+        std::lock_guard<std::mutex> lock(g_network_image_responses_mutex);
+        g_network_image_responses_by_url.clear();
+        g_network_image_request_urls.clear();
+        g_network_image_response_sequence = 0;
+    }
     g_running.store(true);
     g_worker = std::thread(worker_main, profile_directory);
 
     return true;
+}
+
+bool cdp_client_inspect_page_images(CdpPageImageInspectionCallback callback)
+{
+
+    if (!callback || !g_page_ready.load())
+    {
+
+        return false;
+    }
+
+    bool expected = false;
+    if (!g_page_image_inspection_in_flight.compare_exchange_strong(expected, true))
+    {
+
+        return false;
+    }
+
+    const std::string session = current_session_id();
+    if (session.empty())
+    {
+
+        g_page_image_inspection_in_flight.store(false);
+        return false;
+    }
+
+    app_log("browser-manga-detect", "Inspection started for the active webpage");
+    const Json params = {
+        {"expression", kPageImageInspectionExpression},
+        {"returnByValue", true},
+        {"userGesture", false}
+    };
+
+    const std::uint64_t request_id = queue_command("Runtime.evaluate", params, session,
+        [callback = std::move(callback)](const Json& response) mutable
+        {
+
+            CdpPageImageInspection inspection;
+            if (response.contains("error"))
+            {
+
+                inspection.error = response.value("error", Json::object())
+                    .value("message", std::string{"Chrome rejected the image inspection request"});
+            }
+            else if (response.contains("result") && response["result"].contains("exceptionDetails"))
+            {
+
+                inspection.error = response["result"].value("exceptionDetails", Json::object())
+                    .value("text", std::string{"The page image inspection script failed"});
+            }
+            else
+            {
+
+                const Json remote_result = response.value("result", Json::object())
+                    .value("result", Json::object());
+                const Json value = remote_result.value("value", Json());
+                if (!value.is_object())
+                {
+
+                    inspection.error = "Chrome returned no webpage image inspection data";
+                }
+                else
+                {
+
+                    inspection.page_url = value.value("pageUrl", std::string{});
+                    inspection.page_title = value.value("pageTitle", std::string{});
+                    inspection.viewport_width = value.value("viewportWidth", 0);
+                    inspection.viewport_height = value.value("viewportHeight", 0);
+                    inspection.image_element_count = value.value("imageElementCount", static_cast<std::size_t>(0));
+                    const Json items = value.value("candidates", Json::array());
+                    if (items.is_array())
+                    {
+
+                        inspection.candidates.reserve(items.size());
+                        for (const Json& item : items)
+                        {
+
+                            if (!item.is_object())
+                            {
+
+                                continue;
+                            }
+
+                            CdpPageImageCandidate candidate;
+                            parse_page_image_candidate(item, candidate);
+                            rank_page_image_candidate(candidate, inspection.viewport_width,
+                                                      inspection.viewport_height);
+                            inspection.candidates.push_back(std::move(candidate));
+                        }
+                    }
+                    std::stable_sort(inspection.candidates.begin(), inspection.candidates.end(),
+                        [](const CdpPageImageCandidate& left, const CdpPageImageCandidate& right)
+                        {
+
+                            if (left.score != right.score)
+                            {
+
+                                return left.score > right.score;
+                            }
+                            if (left.in_viewport != right.in_viewport)
+                            {
+
+                                return left.in_viewport;
+                            }
+                            const double left_area = left.displayed_width * left.displayed_height;
+                            const double right_area = right.displayed_width * right.displayed_height;
+                            return left_area > right_area;
+                        });
+
+                    const auto selected_candidate = std::find_if(inspection.candidates.begin(),
+                        inspection.candidates.end(),
+                        [](const CdpPageImageCandidate& candidate)
+                        {
+
+                            return candidate.accepted;
+                        });
+                    if (selected_candidate != inspection.candidates.end())
+                    {
+
+                        inspection.selected_index = static_cast<int>(
+                            selected_candidate - inspection.candidates.begin());
+                        selected_candidate->selected = true;
+                        inspection.selection_reason = selected_candidate->ranking_reason;
+                    }
+                }
+            }
+
+            log_page_image_inspection(inspection);
+            g_page_image_inspection_in_flight.store(false);
+            callback(inspection);
+        });
+
+    if (request_id == 0)
+    {
+
+        g_page_image_inspection_in_flight.store(false);
+        return false;
+    }
+
+    return true;
+}
+
+bool cdp_client_capture_page_image(const std::string& image_url,
+                                   std::size_t dom_index,
+                                   CdpPageImageCaptureCallback callback)
+{
+
+    if (!callback || !g_page_ready.load() || image_url.empty())
+    {
+
+        return false;
+    }
+
+    const std::string session = current_session_id();
+    if (session.empty())
+    {
+
+        return false;
+    }
+
+    const bool page_context_source = image_url.rfind("blob:", 0) == 0 ||
+        image_url.rfind("data:", 0) == 0;
+    if (page_context_source)
+    {
+
+        app_log("browser-image-capture", "Extracting page-context image source=%s",
+                diagnostic_image_url(image_url).c_str());
+        const Json params = {
+            {"expression", page_image_fetch_expression(image_url, dom_index)},
+            {"returnByValue", true},
+            {"awaitPromise", true},
+            {"userGesture", false}
+        };
+
+        return queue_command("Runtime.evaluate", params, session,
+            [callback = std::move(callback), image_url](const Json& response) mutable
+            {
+
+                CdpPageImageCapture capture;
+                capture.image_url = image_url;
+                if (response.contains("error"))
+                {
+
+                    capture.error = response.value("error", Json::object())
+                        .value("message", std::string{"Chrome rejected the image extraction request"});
+                }
+                else
+                {
+
+                    const Json remote = response.value("result", Json::object())
+                        .value("result", Json::object());
+                    const Json value = remote.value("value", Json());
+                    if (remote.contains("exceptionDetails"))
+                    {
+
+                        capture.error = remote.value("exceptionDetails", Json::object())
+                            .value("text", std::string{"The page-context image extraction script failed"});
+                    }
+                    else if (!value.is_object())
+                    {
+
+                        capture.error = "Chrome returned no page-context image bytes";
+                    }
+                    else if (!value.value("ok", false))
+                    {
+
+                        capture.error = value.value("error", std::string{"The page could not read this image source"});
+                    }
+                    else
+                    {
+
+                        capture.mime_type = value.value("mimeType", std::string{});
+                        const std::string encoded = value.value("base64", std::string{});
+                        if (encoded.size() > 44739244 ||
+                            !decode_base64_payload(encoded, capture.bytes))
+                        {
+
+                            capture.error = "The page returned invalid or oversized image data";
+                        }
+                        else if (capture.bytes.size() != value.value("byteLength", static_cast<std::size_t>(0)))
+                        {
+
+                            capture.bytes.clear();
+                            capture.error = "The extracted image byte count did not match the page response";
+                        }
+                    }
+                }
+
+                if (!capture.error.empty())
+                {
+
+                    app_log("browser-image-capture", "Page-context extraction failed url=%s reason=%s",
+                            diagnostic_image_url(image_url).c_str(), capture.error.c_str());
+                }
+                else
+                {
+
+                    app_log("browser-image-capture", "Extracted page-context image url=%s mime=%s bytes=%zu",
+                            diagnostic_image_url(image_url).c_str(), capture.mime_type.c_str(),
+                            capture.bytes.size());
+                }
+                callback(capture);
+            }) != 0;
+    }
+
+    if (image_url.rfind("http://", 0) != 0 && image_url.rfind("https://", 0) != 0)
+    {
+
+        app_log("browser-image-capture", "Unsupported image URL scheme url=%s",
+                diagnostic_image_url(image_url).c_str());
+        return false;
+    }
+
+    NetworkImageResponse image_response;
+    {
+
+        std::lock_guard<std::mutex> lock(g_network_image_responses_mutex);
+        const auto response = g_network_image_responses_by_url.find(image_resource_url_key(image_url));
+        if (response == g_network_image_responses_by_url.end())
+        {
+
+            app_log("browser-image-capture", "No recorded image response for url=%s",
+                    diagnostic_image_url(image_url).c_str());
+            return false;
+        }
+        image_response = response->second;
+    }
+
+    if (image_response.session_id != session || !image_response.complete ||
+        image_response.status_code < 200 || image_response.status_code >= 400)
+    {
+
+        app_log("browser-image-capture",
+                "Image response is not available for extraction url=%s status=%d complete=%d",
+                diagnostic_image_url(image_url).c_str(), image_response.status_code,
+                image_response.complete ? 1 : 0);
+        return false;
+    }
+
+    app_log("browser-image-capture", "Requesting original image response url=%s mime=%s",
+            diagnostic_image_url(image_url).c_str(), image_response.mime_type.c_str());
+
+    return queue_command("Network.getResponseBody",
+        Json{{"requestId", image_response.request_id}}, image_response.session_id,
+        [callback = std::move(callback), image_url,
+         mime_type = image_response.mime_type](const Json& response) mutable
+        {
+
+            CdpPageImageCapture capture;
+            capture.image_url = image_url;
+            capture.mime_type = mime_type;
+            if (response.contains("error"))
+            {
+
+                capture.error = response.value("error", Json::object())
+                    .value("message", std::string{"Chrome could not retrieve the original image response body"});
+            }
+            else
+            {
+
+                const Json result = response.value("result", Json::object());
+                const std::string body = result.value("body", std::string{});
+                const bool base64_encoded = result.value("base64Encoded", false);
+                if (body.empty() || body.size() > 67108864)
+                {
+
+                    capture.error = body.empty()
+                        ? "Chrome returned an empty image response body"
+                        : "The original image response exceeds the 64 MiB extraction limit";
+                }
+                else if (base64_encoded)
+                {
+
+                    if (!decode_base64_payload(body, capture.bytes))
+                    {
+
+                        capture.error = "Chrome returned invalid base64 image data";
+                    }
+                }
+                else
+                {
+
+                    capture.bytes.assign(body.begin(), body.end());
+                }
+            }
+
+            if (!capture.error.empty())
+            {
+
+                app_log("browser-image-capture", "Original response extraction failed url=%s reason=%s",
+                        diagnostic_image_url(image_url).c_str(), capture.error.c_str());
+            }
+            else
+            {
+
+                app_log("browser-image-capture", "Extracted original image url=%s mime=%s bytes=%zu base64=%d",
+                        diagnostic_image_url(image_url).c_str(), capture.mime_type.c_str(),
+                        capture.bytes.size(), response.value("result", Json::object()).value("base64Encoded", false) ? 1 : 0);
+            }
+            callback(capture);
+        }) != 0;
 }
 
 bool cdp_client_close_browser(void)
@@ -2441,6 +3507,31 @@ bool cdp_client_dispatch_mouse_event(const char* type, double x, double y,
 
     return queue_command("Input.dispatchMouseEvent", params, current_session_id(),
                          std::move(callback)) != 0;
+}
+
+bool cdp_client_set_focus_emulation_enabled(bool enabled)
+{
+
+    if (!g_page_ready.load())
+    {
+
+        return false;
+    }
+
+    return queue_command("Emulation.setFocusEmulationEnabled",
+                         Json{{"enabled", enabled}}, current_session_id(),
+        [enabled](const Json& response)
+        {
+
+            if (response.contains("error"))
+            {
+
+                const std::string message = response.value("error", Json::object())
+                    .value("message", "Unknown Chrome focus-emulation error");
+                app_log("cdp", "Emulation.setFocusEmulationEnabled(%s) rejected: %s",
+                        enabled ? "true" : "false", message.c_str());
+            }
+        }) != 0;
 }
 
 bool cdp_client_dispatch_key_event(const char* type, const char* key,

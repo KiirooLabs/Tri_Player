@@ -190,6 +190,7 @@ namespace
         GLint flat_world_orientation = -1;
         GLint flat_world_locked = -1;
         GLint alpha_blend = -1;
+        GLint chroma_key_enabled = -1;
         GLint sampling_cursor_uv = -1;
         GLint sampling_cursor_active = -1;
         GLint chroma_key_color = -1;
@@ -293,6 +294,7 @@ namespace
     uniform vec4 u_flat_world_orientation;
     uniform int u_flat_world_locked;
     uniform int u_alpha_blend;
+    uniform int u_chroma_key_enabled;
     uniform vec2 u_sampling_cursor_uv;
     uniform int u_sampling_cursor_active;
     uniform vec3 u_chroma_key_color;
@@ -658,7 +660,7 @@ namespace
 
         vec4 video_pixel = texture(u_source, uv);
 
-        if (u_xr_view != 0 && u_alpha_blend != 0)
+        if (u_xr_view != 0 && u_alpha_blend != 0 && u_chroma_key_enabled != 0)
         {
 
             vec3 nearest_key_color = u_chroma_key_color;
@@ -1024,6 +1026,7 @@ namespace
         g_uniforms.flat_world_orientation = g_gl.get_uniform_location(g_program, "u_flat_world_orientation");
         g_uniforms.flat_world_locked = g_gl.get_uniform_location(g_program, "u_flat_world_locked");
         g_uniforms.alpha_blend = g_gl.get_uniform_location(g_program, "u_alpha_blend");
+        g_uniforms.chroma_key_enabled = g_gl.get_uniform_location(g_program, "u_chroma_key_enabled");
         g_uniforms.sampling_cursor_uv = g_gl.get_uniform_location(g_program, "u_sampling_cursor_uv");
         g_uniforms.sampling_cursor_active = g_gl.get_uniform_location(g_program, "u_sampling_cursor_active");
         g_uniforms.chroma_key_color = g_gl.get_uniform_location(g_program, "u_chroma_key_color");
@@ -1970,7 +1973,8 @@ bool vr_preview_render_openxr_eye(unsigned int source_texture,
     g_last_source_height = source_height;
     g_last_source_format = format;
 
-    const bool key_mask_ready = alpha_blend_enabled && g_chroma_key_settings.edge_connected &&
+    const bool key_mask_ready = alpha_blend_enabled && g_chroma_key_settings.chroma_key_enabled &&
+        g_chroma_key_settings.edge_connected &&
         render_edge_connected_mask(source_texture, source_width, source_height, format);
 
     GLint previous_read_framebuffer = 0;
@@ -2060,6 +2064,8 @@ bool vr_preview_render_openxr_eye(unsigned int source_texture,
                     flat_world_orientation_xyzw[2], flat_world_orientation_xyzw[3]);
     g_gl.uniform_1i(g_uniforms.flat_world_locked, flat_world_locked ? 1 : 0);
     g_gl.uniform_1i(g_uniforms.alpha_blend, alpha_blend_enabled ? 1 : 0);
+    g_gl.uniform_1i(g_uniforms.chroma_key_enabled,
+                    g_chroma_key_settings.chroma_key_enabled ? 1 : 0);
     g_gl.uniform_2f(g_uniforms.sampling_cursor_uv,
                     g_color_sampling_cursor_uv[0], g_color_sampling_cursor_uv[1]);
     g_gl.uniform_1i(g_uniforms.sampling_cursor_active,
@@ -2135,6 +2141,7 @@ void vr_preview_set_chroma_key_settings(const VrChromaKeySettings& settings)
         g_chroma_key_settings.sampled_color_radii[sample] =
             std::clamp(settings.sampled_color_radii[sample], 0.0f, 0.08f);
     }
+    g_chroma_key_settings.chroma_key_enabled = settings.chroma_key_enabled;
     g_chroma_key_settings.edge_connected = settings.edge_connected;
     g_chroma_key_settings.matte_preview = settings.matte_preview;
 
