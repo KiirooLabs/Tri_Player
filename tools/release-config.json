@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "architecture": "x64",
+  "core_asset_name": "Tri_Player_Core_Windows_x64.zip",
+  "manifest_asset_name": "release-manifest.json",
+  "mpv": {
+    "source_repository": "ben-ic/libmpv-win64",
+    "source_tag": "v0.41.0-da4789c-static",
+    "source_release_url": "https://github.com/ben-ic/libmpv-win64/releases/tag/v0.41.0-da4789c-static",
+    "runtime_asset_name": "mpv-2.dll",
+    "runtime_sha256": "3f0d7693fc9689d733b507d264d1acfaf3be0863b92b5043d6ce210f73b5363e",
+    "import_library_asset_name": "mpv.lib",
+    "import_library_sha256": "488ed297e4a75b468a6993605cf4624dc316eae0ec71700a9459f686abd2fd27"
+  }
+}

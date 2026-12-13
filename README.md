@@ -92,9 +92,28 @@ Run the application:
 .\build\Release\Tri_Player.exe
 ```
 
-The app finds its icons in `src/ui/res` relative to the working directory or the executable (`build\Release\` works as-is).
+The app resolves its icons from `src/ui/res` beside the executable first, then checks the working directory for development builds. Keep the `src/ui/res/` folder beside `Tri_Player.exe` in packaged builds.
 
-Diagnostic logging is off by default; turn it on in *Video Settings* to write `tri_player.log`.
+Diagnostic logging is off by default; turn it on in *Video Settings*. The log is stored at `%LOCALAPPDATA%\Tri_Player\tri_player.log` on Windows.
+
+### Application data
+
+On Windows, writable application data is stored separately from the program files in `%LOCALAPPDATA%\Tri_Player`. This includes the ImGui layout, device settings, explorer and browser bookmarks, diagnostics, and device calibration CSV files. On first startup, existing files in the previous working-directory, executable-directory, or roaming-AppData locations are copied into the new directory when the destination does not already exist. The original files are left in place.
+
+### Application version metadata
+
+CMake embeds the application version and release channel in each executable.
+Unconfigured development builds identify themselves as `0.0.0-dev` on the
+window title bar and use the `dev` channel. A release build should set all
+three values to match its GitHub release:
+
+```powershell
+cmake -S . -B build -DTRI_PLAYER_ENABLE_LIBMPV=ON -DTRI_PLAYER_VERSION=1.2.3-beta.1 -DTRI_PLAYER_CHANNEL=beta -DTRI_PLAYER_RELEASE_TAG=v1.2.3-beta.1
+```
+
+The example version is illustrative; use the exact version, channel, and tag
+assigned to the release being built. The release channel must be `dev`, `beta`,
+or `stable`.
 
 ### Build options
 
@@ -107,6 +126,36 @@ Diagnostic logging is off by default; turn it on in *Video Settings* to write `t
 ## Releases
 
 Official Windows builds are published on the [Tri_Player GitHub Releases page](https://github.com/KiirooLabs/Tri_Player/releases).
+
+### Installer-ready core package
+
+The installer pipeline uses a version-specific `Tri_Player_Core_Windows_x64.zip` plus a separate `release-manifest.json`. Generate these files from a clean Release build with:
+
+```powershell
+cmake -S . -B build -DTRI_PLAYER_ENABLE_LIBMPV=ON -DTRI_PLAYER_VERSION=0.1.0-beta.1 -DTRI_PLAYER_CHANNEL=beta -DTRI_PLAYER_RELEASE_TAG=v0.1.0-beta.1
+cmake --build build --config Release --target Tri_Player
+.\tools\package-release.ps1
+```
+
+Replace the example version, channel, and tag with the exact values for the release. The packaging script requires a clean Git working tree and a release tag pointing to the current commit by default, verifies the x64 executable and the pinned libmpv development/runtime files, creates a deterministic core ZIP, and records its SHA-256, size, source commit, pinned upstream mpv asset information, and the minimum Visual C++ runtime version required by the compiler toolset in the manifest. `-AllowDirtyWorkingTree` bypasses the Git cleanliness and tag checks for local packaging tests; the manifest marks those packages `release_ready: false`.
+
+The core ZIP intentionally excludes `mpv-2.dll` and the build-time `mpv.lib`. The manifest pins the upstream `ben-ic/libmpv-win64` static release and the exact runtime DLL checksum; the installer will download and verify that DLL separately before first launch. This core ZIP is an installer payload, not a standalone portable distribution. Until the installer is available, continue using the existing portable ZIP release format described below.
+
+### Building the online installer
+
+The online installer is built with [NSIS 3.13](https://nsis.sourceforge.io/Download). NSIS uses its zlib compressor for this project. Its core installer system is licensed under the zlib/libpng license, which permits commercial use; the NSIS license also identifies separate terms for optional bzip2 and LZMA compressors, so this script deliberately uses zlib.
+
+After creating the core package and manifest, run the following from a Windows development machine with NSIS installed and `makensis.exe` available on `PATH`:
+
+```powershell
+.\tools\build-installer.ps1
+```
+
+The build script validates the package hash and pinned libmpv metadata, compiles `Tri_Player_Setup_x64.exe`, and adds the setup asset's size and SHA-256 to `release-manifest.json`. For a local package created with `-AllowDirtyWorkingTree`, use `-AllowTestPackage`; the resulting installer is only a build test and cannot install until its exact versioned assets have been published to GitHub Releases.
+
+The installer defaults to `%LOCALAPPDATA%\Programs\Tri_Player`. It downloads the version-pinned core ZIP and libmpv runtime, verifies both SHA-256 values, validates the x64 PE files, and then swaps the staged application into place. It preserves unknown files in an existing Tri_Player folder and does not modify `%LOCALAPPDATA%\Tri_Player`. To migrate settings from a portable ZIP installation, choose that existing extracted folder as the install directory; the installer cannot discover a portable folder located elsewhere on the computer. If the Microsoft Visual C++ x64 runtime is missing or older than the compiler toolset requires, setup asks permission to download the latest supported runtime from Microsoft and verifies its Authenticode signature before starting it. Chrome and SteamVR remain optional and are not installed by setup.
+
+Uninstall removes installer-owned program files and shortcuts. It keeps `%LOCALAPPDATA%\Tri_Player` and known legacy settings files by default; the uninstaller provides a separate opt-in checkbox to remove user data, including the MangaCache, Chrome profile, AI runtime, and legacy settings copies.
 
 ### Windows x64 beta package
 
@@ -175,3 +224,9 @@ The package's release information identifies bundled supporting libraries includ
 The package repository is the reference for the selected Windows build, its dependency information, and available package materials. Refer to the respective upstream projects for component source code and licensing information. The package repository should not be assumed to contain all corresponding source files or independently satisfy every redistribution requirement.
 
 See [third_party/mpv/README.md](third_party/mpv/README.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for further details.
+
+## In-app update installation
+
+Installed copies can download the version-specific `Tri_Player_Setup_x64.exe` from a compatible GitHub release. The updater requires the release asset's GitHub-provided SHA-256 digest, checks the downloaded file size and x64 PE architecture, and only launches the installer after the digest matches. Portable and development copies continue to use the release page for manual updates rather than creating a second registered installation.
+
+When the user confirms **Install and Restart**, Tri_Player launches the verified setup executable with `/TRIPLAYERUPDATE` and then performs its normal orderly shutdown. Update-mode setup waits briefly for the player process to exit before replacing the installed files. Normal manual installer launches retain the existing retry/cancel behavior when Tri_Player is still running.

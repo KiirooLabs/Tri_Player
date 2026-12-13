@@ -12,8 +12,9 @@
  * PUBLIC FUNCTIONS
  * ----------------
  * app_log_init(path)
- *   Initializes the logger once, selects the output path (defaulting to
- *   tri_player.log when no path is supplied), creates its synchronization state,
+ *   Initializes the logger once, interprets the supplied path as UTF-8, selects
+ *   the output path (defaulting to tri_player.log when no path is supplied),
+ *   creates its synchronization state,
  *   and starts with logging disabled.
  *
  * app_log_set_enabled(enabled) / app_log_is_enabled()

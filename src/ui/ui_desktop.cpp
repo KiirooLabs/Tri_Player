@@ -21,12 +21,14 @@
  *   UI integration points rather than duplicating subsystem logic here.
  */
 #include "ui_desktop.h"
+#include "app/app_paths.h"
 #include "ai/depth_installer.h"
 #include "ai/depth_inference.h"
 #include "browser/browser_view.h"
 #include "browser/cdp_client.h"
 #include "devices_window.h"
 #include "app/script_playback.h"
+#include "update/update_service.h"
 #include "core/log.h"
 #include "devices/keon2/keon2_engine.h"
 #include "devices/powerblow/powerblow_engine.h"
@@ -62,6 +64,7 @@
 
 #define NOMINMAX
 #include <windows.h>
+#include <shellapi.h>
 #include <objbase.h>
 #include <wincodec.h>
 #include <shobjidl.h>
@@ -150,6 +153,9 @@ namespace
     bool g_help_open_requested = false;
     bool g_license_open = false;
     bool g_license_open_requested = false;
+    bool g_update_open = false;
+    bool g_update_open_requested = false;
+    bool g_update_install_confirm = false;
 
     std::vector<MediaAudioOutput> g_audio_outputs;
     std::string g_selected_audio_output = "auto";
@@ -763,7 +769,10 @@ namespace
 
         std::error_code error;
         const std::filesystem::path current = std::filesystem::current_path(error);
-        std::array<std::filesystem::path, 5> candidates = {
+        std::array<std::filesystem::path, 8> candidates = {
+            app_paths::resource_path("src/ui/res"),
+            app_paths::resource_path("res"),
+            app_paths::resource_path("ui/res"),
             current / "src" / "ui" / "res",
             current / ".." / "src" / "ui" / "res",
             current / ".." / ".." / "src" / "ui" / "res",
@@ -781,30 +790,6 @@ namespace
             }
         }
 
-        wchar_t executable_path[32768] = {};
-        const DWORD length = GetModuleFileNameW(nullptr, executable_path,
-                                                static_cast<DWORD>(std::size(executable_path)));
-        if (length > 0 && length < std::size(executable_path))
-        {
-
-            const std::filesystem::path executable_directory =
-                std::filesystem::path(executable_path).parent_path();
-            std::array<std::filesystem::path, 3> executable_candidates = {
-                executable_directory / "src" / "ui" / "res",
-                executable_directory / ".." / "src" / "ui" / "res",
-                executable_directory / ".." / ".." / "src" / "ui" / "res"
-            };
-
-            for (const auto& candidate : executable_candidates)
-            {
-
-                if (std::filesystem::exists(candidate / "play.png", error))
-                {
-
-                    return candidate;
-                }
-            }
-        }
 
         return {};
     }
@@ -1128,16 +1113,7 @@ namespace
     std::filesystem::path explorer_bookmarks_file(void)
     {
 
-        wchar_t executable_path[32768] = {};
-        const DWORD length = GetModuleFileNameW(nullptr, executable_path,
-                                                static_cast<DWORD>(std::size(executable_path)));
-        if (length == 0 || length >= std::size(executable_path))
-        {
-
-            return std::filesystem::path(L"bookmarks.txt");
-        }
-
-        return std::filesystem::path(executable_path).parent_path() / L"bookmarks.txt";
+        return app_paths::user_data_file("bookmarks.txt");
     }
 
     int find_bookmark(const std::filesystem::path& dir)
@@ -2624,6 +2600,14 @@ namespace
         if (ImGui::BeginMenu("Help"))
         {
 
+            if (ImGui::MenuItem("Check for Updates..."))
+            {
+
+                g_update_open = true;
+                g_update_open_requested = true;
+                update_service::start_check(false);
+            }
+
             if (ImGui::MenuItem("Application guide"))
             {
 
@@ -2907,6 +2891,275 @@ namespace
         {
 
             g_license_open = false;
+            ImGui::CloseCurrentPopup();
+        }
+
+        ImGui::EndPopup();
+    }
+
+    void draw_update_modal(void)
+    {
+
+        if (g_update_open_requested)
+        {
+
+            ImGui::OpenPopup("Tri_Player Updates");
+            g_update_open_requested = false;
+        }
+
+        ImGui::SetNextWindowSize(ImVec2(ui_scale_for_current_context(720.0f),
+                                        ui_scale_for_current_context(650.0f)), ImGuiCond_Appearing);
+        if (!ImGui::BeginPopupModal("Tri_Player Updates", &g_update_open,
+                                    ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoResize))
+        {
+
+            return;
+        }
+
+        const update_service::Snapshot snapshot = update_service::get_snapshot();
+        ImGui::TextUnformatted("Tri_Player update checker");
+        ImGui::Separator();
+        ImGui::Text("Installed version: %s (%s)",
+                    snapshot.current_version.c_str(), snapshot.current_channel.c_str());
+
+        if (!snapshot.last_checked_utc.empty())
+        {
+
+            ImGui::TextDisabled("Last successful check: %s", snapshot.last_checked_utc.c_str());
+        }
+
+        ImGui::Spacing();
+        switch (snapshot.status)
+        {
+            case update_service::Status::NotChecked:
+                ImGui::TextWrapped("Updates have not been checked yet.");
+                break;
+            case update_service::Status::Checking:
+                ImGui::TextUnformatted("Checking GitHub releases...");
+                ImGui::TextDisabled("The request is running in the background. Tri_Player remains responsive.");
+                break;
+            case update_service::Status::UpToDate:
+                ImGui::TextUnformatted("You're up to date.");
+                if (!snapshot.from_cache)
+                {
+
+                    ImGui::TextWrapped("%s", snapshot.message.c_str());
+                }
+                break;
+            case update_service::Status::UpdateAvailable:
+                ImGui::TextUnformatted("An update is available.");
+                ImGui::Text("Available version: %s (%s)",
+                            snapshot.available_version.c_str(), snapshot.available_channel.c_str());
+                if (!snapshot.release_date.empty())
+                {
+
+                    ImGui::TextWrapped("Published: %s", snapshot.release_date.c_str());
+                }
+                if (!snapshot.from_cache)
+                {
+
+                    ImGui::TextWrapped("%s", snapshot.message.c_str());
+                }
+                if (!snapshot.installer_available)
+                {
+
+                    ImGui::TextWrapped("This release does not yet provide %s. You can review the release notes, but in-app installation is not available for this release.",
+                                       "Tri_Player_Setup_x64.exe");
+                }
+                ImGui::Spacing();
+                ImGui::TextUnformatted("Release notes");
+                ImGui::BeginChild("##TriPlayerUpdateReleaseNotes",
+                    ImVec2(0.0f, ui_scale_for_current_context(285.0f)), true,
+                    ImGuiWindowFlags_HorizontalScrollbar);
+                if (snapshot.release_notes.empty())
+                {
+
+                    ImGui::TextDisabled("This release does not include release notes.");
+                }
+                else
+                {
+
+                    ImGui::TextUnformatted(snapshot.release_notes.c_str());
+                }
+                ImGui::EndChild();
+                break;
+            case update_service::Status::NoCompatibleRelease:
+                ImGui::TextUnformatted("No compatible releases were found.");
+                if (!snapshot.from_cache)
+                {
+
+                    ImGui::TextWrapped("%s", snapshot.message.c_str());
+                }
+                break;
+            case update_service::Status::Error:
+                ImGui::TextUnformatted("The update check could not be completed.");
+                ImGui::TextWrapped("%s", snapshot.message.c_str());
+                break;
+            case update_service::Status::DownloadingInstaller:
+            {
+                ImGui::TextUnformatted("Downloading the verified installer...");
+                const float progress = snapshot.installer_size > 0
+                    ? static_cast<float>(snapshot.installer_downloaded_bytes) /
+                      static_cast<float>(snapshot.installer_size)
+                    : 0.0f;
+                char progress_label[96]{};
+                std::snprintf(progress_label, sizeof(progress_label), "%llu / %llu bytes",
+                    static_cast<unsigned long long>(snapshot.installer_downloaded_bytes),
+                    static_cast<unsigned long long>(snapshot.installer_size));
+                ImGui::ProgressBar(std::clamp(progress, 0.0f, 1.0f), ImVec2(-1.0f, 0.0f), progress_label);
+                ImGui::TextDisabled("The installer is written to a temporary directory and SHA-256 verified before it can run.");
+                break;
+            }
+            case update_service::Status::InstallerReady:
+                ImGui::TextUnformatted("Installer downloaded and verified.");
+                ImGui::TextWrapped("%s", snapshot.message.c_str());
+                ImGui::TextWrapped("Choose Install and Restart when you are ready. Tri_Player will close, ending any active playback or VR session, and the verified setup program will perform the upgrade.");
+                break;
+            case update_service::Status::DownloadError:
+                ImGui::TextUnformatted("The installer could not be downloaded or started.");
+                ImGui::TextWrapped("%s", snapshot.message.c_str());
+                break;
+        }
+
+        if (snapshot.from_cache)
+        {
+
+            ImGui::TextDisabled("%s", snapshot.message.c_str());
+        }
+
+        ImGui::Separator();
+        if (snapshot.status == update_service::Status::UpdateAvailable &&
+            !snapshot.release_url.empty())
+        {
+
+            if (ImGui::Button("View Release on GitHub",
+                              ImVec2(ui_scale_for_current_context(190.0f),
+                                     ui_scale_for_current_context(32.0f))))
+            {
+
+                const HINSTANCE result = ShellExecuteA(nullptr, "open",
+                    snapshot.release_url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                if (reinterpret_cast<std::intptr_t>(result) <= 32)
+                {
+
+                    app_log("update", "Could not open GitHub release page (ShellExecute result %lld)",
+                            static_cast<long long>(reinterpret_cast<std::intptr_t>(result)));
+                }
+            }
+        }
+
+        if (snapshot.status == update_service::Status::UpdateAvailable &&
+            snapshot.installer_available && snapshot.installer_download_supported)
+        {
+            if (!snapshot.installed_copy)
+            {
+                ImGui::TextWrapped("This copy is not running from its registered installation directory. In-app installation is disabled for portable and development copies so it cannot create a second installation. Use View Release on GitHub to update manually.");
+            }
+            else
+            {
+                if (ImGui::Button("Download Update",
+                                  ImVec2(ui_scale_for_current_context(150.0f),
+                                         ui_scale_for_current_context(32.0f))))
+                {
+                    g_update_install_confirm = false;
+                    if (!update_service::start_installer_download())
+                    {
+                        app_log("update", "Could not start the installer download");
+                    }
+                }
+            }
+        }
+        else if (snapshot.status == update_service::Status::UpdateAvailable &&
+                 snapshot.installer_available && !snapshot.installer_download_supported)
+        {
+            ImGui::TextWrapped("The release has an installer asset, but GitHub did not provide a valid SHA-256 digest. In-app installation is disabled for safety. Use View Release on GitHub instead.");
+        }
+
+        if (snapshot.status == update_service::Status::DownloadingInstaller)
+        {
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel Download",
+                              ImVec2(ui_scale_for_current_context(145.0f),
+                                     ui_scale_for_current_context(32.0f))))
+            {
+                update_service::cancel_installer_download();
+            }
+        }
+
+        if (snapshot.status == update_service::Status::InstallerReady)
+        {
+            if (!g_update_install_confirm)
+            {
+                if (ImGui::Button("Install and Restart...",
+                                  ImVec2(ui_scale_for_current_context(190.0f),
+                                         ui_scale_for_current_context(32.0f))))
+                {
+                    g_update_install_confirm = true;
+                }
+            }
+            else
+            {
+                ImGui::TextWrapped("Confirm that you want to close Tri_Player and launch the verified installer now.");
+                if (ImGui::Button("Confirm and Exit",
+                                  ImVec2(ui_scale_for_current_context(150.0f),
+                                         ui_scale_for_current_context(32.0f))))
+                {
+                    if (update_service::launch_installer_and_exit())
+                    {
+                        g_update_open = false;
+                        ImGui::CloseCurrentPopup();
+                    }
+                    else
+                    {
+                        g_update_install_confirm = false;
+                    }
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Cancel", ImVec2(ui_scale_for_current_context(90.0f),
+                                                     ui_scale_for_current_context(32.0f))))
+                {
+                    g_update_install_confirm = false;
+                }
+            }
+        }
+
+        if (snapshot.status == update_service::Status::DownloadError &&
+            snapshot.installed_copy && snapshot.installer_download_supported)
+        {
+            ImGui::SameLine();
+            if (ImGui::Button("Retry Download",
+                              ImVec2(ui_scale_for_current_context(135.0f),
+                                     ui_scale_for_current_context(32.0f))))
+            {
+                if (!update_service::start_installer_download())
+                {
+                    app_log("update", "Could not restart the installer download");
+                }
+            }
+        }
+
+        ImGui::SameLine();
+        const bool busy = snapshot.status == update_service::Status::Checking ||
+            snapshot.status == update_service::Status::DownloadingInstaller ||
+            snapshot.status == update_service::Status::InstallerReady;
+        ImGui::BeginDisabled(busy);
+        if (ImGui::Button("Check Again",
+                           ImVec2(ui_scale_for_current_context(120.0f),
+                                  ui_scale_for_current_context(32.0f))))
+        {
+
+            g_update_install_confirm = false;
+            update_service::start_check(true);
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Close",
+                          ImVec2(ui_scale_for_current_context(80.0f),
+                                 ui_scale_for_current_context(32.0f))))
+        {
+
+            g_update_open = false;
+            g_update_install_confirm = false;
             ImGui::CloseCurrentPopup();
         }
 
@@ -4870,6 +5123,7 @@ void ui_desktop_render(GLFWwindow* window)
 
     draw_help_modal();
     draw_license_modal();
+    draw_update_modal();
 
     const float bottom_y = bottom_target_y + (height + 10.0f - bottom_target_y) * (1.0f - g_bottom_visibility);
     ImGui::SetNextWindowPos(ImVec2(bottom_x, bottom_y));

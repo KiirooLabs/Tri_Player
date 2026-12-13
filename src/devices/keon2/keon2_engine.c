@@ -11,6 +11,7 @@
  * - Keep manual, script, calibration, and live-input control arbitration intact.
  */
 #include "devices/keon2/keon2_engine.h"
+#include "app/app_paths_c.h"
 #include "ble/ble_backend.h"
 #include "ble/ble_util.h"
 #include "core/log.h"
@@ -457,7 +458,14 @@ static void run_calib(void)
     for (int i = 0; i < nc; i++)
         if (_strnicmp(ch[i].chr, "00001601", 8) == 0 && (ch[i].flags & BLE_READ)) { si = i; break; }
     if (si < 0) { snprintf(g_calib_msg, sizeof g_calib_msg, "calib: status char 00001601 not found"); return; }
-    FILE *f = fopen("keon2_calib.csv", "w"), *g = fopen("keon2_calib_summary.csv", "w");
+    wchar_t calibration_path[32768];
+    wchar_t summary_path[32768];
+    FILE *f = app_paths_user_data_file_w(L"keon2_calib.csv", calibration_path,
+                                         sizeof calibration_path / sizeof calibration_path[0])
+        ? _wfopen(calibration_path, L"w") : NULL;
+    FILE *g = app_paths_user_data_file_w(L"keon2_calib_summary.csv", summary_path,
+                                         sizeof summary_path / sizeof summary_path[0])
+        ? _wfopen(summary_path, L"w") : NULL;
     
     if (!f || !g) { if (f) fclose(f); if (g) fclose(g); snprintf(g_calib_msg, sizeof g_calib_msg, "cannot open calib files"); return; }
     

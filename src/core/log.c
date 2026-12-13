@@ -13,6 +13,7 @@
 #include <windows.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <wchar.h>
 
 #define LOG_LINES    512
 #define LOG_LINE_LEN 480
@@ -20,7 +21,7 @@
 static CRITICAL_SECTION g_cs;
 static volatile LONG g_ready;
 static volatile LONG g_enabled;
-static char     g_path[260];
+static wchar_t  g_path[32768];
 static char     g_ring[LOG_LINES][LOG_LINE_LEN];
 static unsigned g_head, g_tail;
 
@@ -30,7 +31,13 @@ void app_log_init(const char *path)
     if (InterlockedCompareExchange(&g_ready, 0, 0)) return;
 
     InitializeCriticalSection(&g_cs);
-    snprintf(g_path, sizeof g_path, "%s", path ? path : "tri_player.log");
+    const char *selected_path = path ? path : "tri_player.log";
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, selected_path, -1,
+                            g_path, (int)(sizeof g_path / sizeof g_path[0])) == 0)
+    {
+
+        wcscpy_s(g_path, sizeof g_path / sizeof g_path[0], L"tri_player.log");
+    }
 
     g_head = g_tail = 0;
 
@@ -98,7 +105,7 @@ void app_log_flush(void)
     if (InterlockedCompareExchange(&g_enabled, 0, 0) && g_tail != g_head) 
     {
 
-        FILE *f = fopen(g_path, "a");
+        FILE *f = _wfopen(g_path, L"a");
 
         if (f) 
         {

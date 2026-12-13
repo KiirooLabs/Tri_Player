@@ -17,6 +17,7 @@
  *   path to the independent image viewer on the UI thread.
  */
 #include "browser/browser_view.h"
+#include "app/app_paths.h"
 #include "ai/depth_inference.h"
 #include "browser/vr_keyboard_layout.h"
 
@@ -155,16 +156,7 @@ namespace
     std::filesystem::path browser_bookmarks_file(void)
     {
 
-        wchar_t executable_path[32768] = {};
-        const DWORD length = GetModuleFileNameW(nullptr, executable_path,
-                                                static_cast<DWORD>(std::size(executable_path)));
-        if (length > 0 && length < std::size(executable_path))
-        {
-
-            return std::filesystem::path(executable_path).parent_path() / L"browser_bookmarks.txt";
-        }
-
-        return std::filesystem::path(L"browser_bookmarks.txt");
+        return app_paths::user_data_file("browser_bookmarks.txt");
     }
 
     std::string fallback_bookmark_title(const std::string& url)

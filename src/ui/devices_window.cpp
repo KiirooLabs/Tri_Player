@@ -11,6 +11,7 @@
  * - Device operations are handed to worker logic so the UI remains responsive.
  */
 #include "devices_window.h"
+#include "app/app_paths.h"
 
 #include "imgui.h"
 #include "ble/ble_backend.h"
@@ -122,31 +123,7 @@ namespace
     std::filesystem::path device_settings_path(void)
     {
 
-        const char* base = nullptr;
-    #ifdef _WIN32
-        base = std::getenv("APPDATA");
-    #else
-        base = std::getenv("XDG_CONFIG_HOME");
-
-        if (!base || !*base)
-        {
-
-            const char* home = std::getenv("HOME");
-
-            if (home && *home)
-            {
-
-                return std::filesystem::path(home) / ".config" / "Tri_Player" / "devices.ini";
-            }
-        }
-    #endif
-        if (base && *base)
-        {
-
-            return std::filesystem::path(base) / "Tri_Player" / "devices.ini";
-        }
-
-        return std::filesystem::current_path() / "devices.ini";
+        return app_paths::user_data_file("devices.ini");
     }
 
     void load_remembered_devices(void)

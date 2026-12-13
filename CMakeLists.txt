@@ -1,5 +1,32 @@
 cmake_minimum_required(VERSION 3.21)
-project(Tri_Player C CXX)
+
+set(TRI_PLAYER_VERSION "0.0.0-dev" CACHE STRING "Semantic version displayed by this Tri_Player build")
+set(TRI_PLAYER_CHANNEL "dev" CACHE STRING "Release channel: dev, beta, or stable")
+set(TRI_PLAYER_RELEASE_TAG "" CACHE STRING "GitHub release tag associated with this build")
+
+if(NOT TRI_PLAYER_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$")
+    message(FATAL_ERROR "TRI_PLAYER_VERSION must be a SemVer-compatible version, for example 0.2.0-beta.1")
+endif()
+
+if(NOT TRI_PLAYER_CHANNEL MATCHES "^(dev|beta|stable)$")
+    message(FATAL_ERROR "TRI_PLAYER_CHANNEL must be dev, beta, or stable")
+endif()
+
+string(REGEX MATCH "^([0-9]+)\\.([0-9]+)\\.([0-9]+)" TRI_PLAYER_VERSION_CORE "${TRI_PLAYER_VERSION}")
+set(TRI_PLAYER_VERSION_MAJOR "${CMAKE_MATCH_1}")
+set(TRI_PLAYER_VERSION_MINOR "${CMAKE_MATCH_2}")
+set(TRI_PLAYER_VERSION_PATCH "${CMAKE_MATCH_3}")
+
+project(Tri_Player VERSION "${TRI_PLAYER_VERSION_CORE}" LANGUAGES C CXX)
+
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated/app")
+configure_file(
+    src/app/app_version.h.in
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/app/app_version.h"
+    @ONLY
+)
+
+message(STATUS "Tri_Player version: ${TRI_PLAYER_VERSION} (${TRI_PLAYER_CHANNEL})")
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_CXX_STANDARD 20)
@@ -120,6 +147,8 @@ target_link_libraries(tp_imgui PUBLIC glfw OpenGL::GL)
 add_executable(Tri_Player
     src/app/main.cpp
     src/app/app.cpp
+    src/app/app_paths.cpp
+    src/update/update_service.cpp
     src/app/script_playback.cpp
     src/ai/depth_installer.cpp
     src/ai/depth_inference.cpp
@@ -148,12 +177,12 @@ if(WIN32)
     set_target_properties(Tri_Player PROPERTIES WIN32_EXECUTABLE TRUE)
     target_sources(Tri_Player PRIVATE src/ui/desktop_icon.rc)
 endif()
-target_include_directories(Tri_Player PRIVATE src)
+target_include_directories(Tri_Player PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_compile_definitions(Tri_Player PRIVATE TARGET_DEVICE_NAME="${KEON_DEVICE_NAME}")
 target_link_libraries(Tri_Player PRIVATE
     tp_imgui glfw OpenGL::GL tp_ble tp_core Threads::Threads winmm
     ixwebsocket::ixwebsocket nlohmann_json::nlohmann_json
-    winhttp ws2_32 advapi32 comdlg32 user32 windowscodecs ole32 WindowsApp d3d11 dxgi
+    winhttp ws2_32 advapi32 bcrypt comdlg32 user32 windowscodecs ole32 WindowsApp d3d11 dxgi
 )
 if(WIN32)
     if(NOT TARGET OpenXR::openxr_loader)

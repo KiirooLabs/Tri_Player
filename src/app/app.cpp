@@ -10,6 +10,9 @@
  *   shutdown ordering consistent with each subsystem's dependencies.
  */
 #include "app.h"
+#include "app/app_paths.h"
+#include "app/app_version.h"
+#include "update/update_service.h"
 #include "ai/depth_installer.h"
 #include "ai/depth_inference.h"
 #include "core/log.h"
@@ -26,6 +29,7 @@
 #include <functional>
 #include <exception>
 #include <utility>
+#include <string>
 
 #include <GLFW/glfw3.h>
 
@@ -46,6 +50,7 @@ namespace
 {
 
     std::function<void(double)>* g_redraw_frame = nullptr;
+    std::string g_imgui_ini_path;
 
     void on_window_refresh(GLFWwindow*)
     {
@@ -91,6 +96,7 @@ namespace
 
         g_redraw_frame = nullptr;
 
+        run_shutdown_stage("Update checker", [] { update_service::shutdown(); });
         run_shutdown_stage("Depth page inference", [] { depth_inference_shutdown(); });
         run_shutdown_stage("Depth model installer", [] { depth_installer_shutdown(); });
         run_shutdown_stage("Browser view", [] { browser_view_shutdown(); });
@@ -137,6 +143,8 @@ namespace
 int app_run(void)
 {
 
+    const bool paths_ready = app_paths::initialize();
+
     if (!glfwInit())
     {
 
@@ -148,7 +156,8 @@ int app_run(void)
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 0);
     glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
 
-    GLFWwindow* window = glfwCreateWindow(1280, 800, "Tri_Player", nullptr, nullptr);
+    const std::string window_title = "Tri_Player " TRI_PLAYER_VERSION_STRING;
+    GLFWwindow* window = glfwCreateWindow(1280, 800, window_title.c_str(), nullptr, nullptr);
     if (!window)
     {
 
@@ -162,6 +171,8 @@ int app_run(void)
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
+    g_imgui_ini_path = app_paths::path_to_utf8(app_paths::user_data_file("imgui.ini"));
+    ImGui::GetIO().IniFilename = g_imgui_ini_path.c_str();
     ImGui::StyleColorsDark();
 
     ui_apply_style();
@@ -169,7 +180,25 @@ int app_run(void)
     ImGui_ImplGlfw_InitForOpenGL(window, true);
     ImGui_ImplOpenGL3_Init("#version 130");
 
-    app_log_init("tri_player.log");
+    const std::string log_path = app_paths::path_to_utf8(
+        app_paths::user_data_file("tri_player.log"));
+    app_log_init(log_path.c_str());
+    if (!paths_ready)
+    {
+
+        std::fprintf(stderr, "Could not create the Tri_Player user-data directory.\n");
+    }
+    app_log("app", "Tri_Player version %s, channel %s, release tag %s",
+            TRI_PLAYER_VERSION_STRING, TRI_PLAYER_CHANNEL_STRING,
+            TRI_PLAYER_RELEASE_TAG_STRING[0] ? TRI_PLAYER_RELEASE_TAG_STRING : "(none)");
+    const std::string executable_directory = app_paths::path_to_utf8(
+        app_paths::executable_directory());
+    const std::string user_data_directory = app_paths::path_to_utf8(
+        app_paths::user_data_directory());
+    app_log("app", "Executable directory: %s", executable_directory.c_str());
+    app_log("app", "User-data directory: %s (initialization %s)",
+            user_data_directory.c_str(), paths_ready ? "ready" : "failed");
+    update_service::initialize();
     devices_window_init();
 
     if (!live_input::initialize())
@@ -350,6 +379,10 @@ int app_run(void)
         const double poll_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - poll_start).count();
         draw_frame(poll_ms);
+        if (update_service::install_handoff_requested())
+        {
+            glfwSetWindowShouldClose(window, GLFW_TRUE);
+        }
     }
 
     app_log("app", "Main loop stopping; orderly shutdown requested");

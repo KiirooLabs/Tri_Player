@@ -21,3 +21,9 @@ browser_bookmarks.txt
 **/DepthAnythingV2/model/
 **/DepthAnythingV2/install_manifest.json
 **/DepthAnythingV2.install.log
+
+# generated release artifacts
+release/
+
+# generated NSIS build configuration
+installer/_generated-build.nsh
