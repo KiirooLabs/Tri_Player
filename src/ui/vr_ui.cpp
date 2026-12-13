@@ -2302,7 +2302,7 @@ void vr_ui_render(void)
     constexpr float kScrollRate = 18.0f;
     const float raw_scroll = active_hand->thumbstick_y;
     const float raw_scroll_magnitude = std::fabs(raw_scroll);
-    const bool scroll_active = !keyboard_active && !(image_active && browser_page_active) && g_panel_visible && pointer_hit && !g_browser_panel_positioning &&
+    const bool scroll_active = !keyboard_active && g_panel_visible && pointer_hit && !g_browser_panel_positioning &&
                                !g_browser_pointer_drag_captured && !g_browser_resolution_dragging &&
                                std::isfinite(raw_scroll) &&
                                raw_scroll_magnitude > kScrollDeadzone;
