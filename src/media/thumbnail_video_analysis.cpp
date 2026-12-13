@@ -1,8 +1,34 @@
 /*
- * Tri_Player - Pixel-based thumbnail and frame analysis.
+ * media/thumbnail_video_analysis.cpp - CPU-side stereo, projection, and frame analysis.
  *
- * Implements stereo-layout matching, projection evidence, and frame fingerprints.
+ * Converts tightly packed RGBA input into a grayscale luma image, then measures
+ * visual evidence that can help the video-format detector distinguish mono,
+ * Side-by-side, Top-bottom, equirectangular, and fisheye-like content. It is a
+ * heuristic analyzer only: it does not read files, query libmpv, inspect
+ * filenames, access OpenGL, or choose the final application video format.
+ *
+ * STEREO MATCHING
+ * ---------------
+ * Candidate eye regions are sampled on a grid of image patches. Normalized
+ * correlation searches nearby pixels in the opposite half of a candidate split;
+ * match strength and uniqueness are accumulated separately for vertical and
+ * horizontal splits so repeated texture does not automatically count as a
+ * convincing stereo pair.
+ *
+ * PROJECTION AND FRAME EVIDENCE
+ * ----------------------------
+ * Projection measurements use edge continuity and circular-boundary/content
+ * evidence to identify possible 360-degree layouts while rejecting regions
+ * without enough active image detail. Compact luma fingerprints let callers
+ * compare distinct frames and avoid treating repeated or nearly identical
+ * images as independent evidence. All returned scores remain hints for the
+ * caller to combine with metadata, explicit filename hints, and user choices.
+ *
+ * The public input, result, and validity contracts are documented in
+ * thumbnail_video_analysis.h. Invalid dimensions or insufficient image detail
+ * must remain non-classifying evidence rather than being promoted to a format.
  */
+
 #include "media/thumbnail_video_analysis.h"
 
 #include <algorithm>

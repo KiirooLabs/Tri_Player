@@ -1,3 +1,14 @@
+/*
+ * browser/vr_keyboard_layout.h - Shared dimensions for the in-app VR keyboard.
+ *
+ * Defines the keyboard's logical drawing canvas and its physical world-space
+ * width. The VR keyboard renderer and Browser interaction code use these same
+ * values so hit testing, layout scaling, and the OpenXR panel geometry agree.
+ *
+ * world_height_m is derived from the canvas aspect ratio; update the canvas
+ * dimensions or world width together rather than independently adjusting the
+ * physical height and introducing a distorted keyboard surface.
+ */
 #ifndef TRI_PLAYER_VR_KEYBOARD_LAYOUT_H
 #define TRI_PLAYER_VR_KEYBOARD_LAYOUT_H
 

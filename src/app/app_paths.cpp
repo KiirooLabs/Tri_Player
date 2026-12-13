@@ -1,3 +1,26 @@
+/*
+ * app/app_paths.cpp - Executable-relative resources and per-user data paths.
+ *
+ * Resolves packaged resources beside the running executable while keeping
+ * writable settings, bookmarks, logs, browser state, and other persistent data
+ * in the user's Tri_Player data directory. Windows builds normally use
+ * %LOCALAPPDATA%; non-Windows builds use XDG_DATA_HOME or ~/.local/share.
+ *
+ * LEGACY DATA MIGRATION
+ * ---------------------
+ * initialize() creates the user-data directory and copies recognized files
+ * from earlier working-directory, executable-directory, and roaming-AppData
+ * locations when the destination does not already exist. The original files
+ * are preserved. Resource lookup remains executable-relative and is not
+ * redirected into the writable data directory.
+ *
+ * C INTEROP
+ * ---------
+ * app_paths_user_data_file_w() exposes a UTF-16 path helper for C callers that
+ * need a file below the user-data directory. It creates the base directory and
+ * reports failure for invalid arguments, an undersized output buffer, or a
+ * directory-creation failure.
+ */
 #include "app/app_paths.h"
 #include "app/app_paths_c.h"
 

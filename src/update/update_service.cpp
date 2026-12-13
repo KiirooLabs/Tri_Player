@@ -1,3 +1,32 @@
+/*
+ * update/update_service.cpp - GitHub release checking and verified installer handoff.
+ *
+ * Queries the public Tri_Player GitHub Releases API with WinHTTP, parses release
+ * metadata, compares semantic versions against the embedded application version,
+ * and publishes a thread-safe Snapshot for the Help/update UI. Network checks and
+ * installer downloads run on a worker thread rather than blocking the render loop.
+ *
+ * RELEASE SELECTION AND CACHE
+ * ---------------------------
+ * Draft releases and malformed tags are ignored. Stable builds exclude prereleases;
+ * beta and development builds may select stable or prerelease versions. Successful
+ * results are cached in the per-user application-data directory and reused for the
+ * configured cache interval unless the caller explicitly forces another check.
+ *
+ * VERIFIED INSTALLER FLOW
+ * -----------------------
+ * In-app installation is limited to an executable whose directory matches the
+ * install location registered by the installer. A compatible release must expose
+ * the expected version-specific setup asset and a GitHub SHA-256 digest. The
+ * download path validates the release URL and size, writes to a temporary file,
+ * verifies the digest and x64 PE architecture, and only then marks the installer
+ * ready. User confirmation launches the verified setup with /TRIPLAYERUPDATE and
+ * signals the application to perform its orderly shutdown.
+ *
+ * Keep HTTP work, hashing, cancellation, worker lifetime, and UI-visible state
+ * coordinated through the service mutex and Snapshot API; the renderer should only
+ * read copied state and request operations through the public functions.
+ */
 #include "update/update_service.h"
 
 #include "app/app_paths.h"
