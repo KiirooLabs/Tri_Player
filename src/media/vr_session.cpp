@@ -191,6 +191,7 @@ namespace
     float g_video_view_yaw = 0.0f;
     float g_video_view_pitch = 0.0f;
     float g_video_view_fov = 90.0f;
+    float g_image_zoom_scale = 1.0f;
     float g_flat_perspective_world_orientation[4] = {0.0f, 0.0f, 0.0f, 1.0f};
 
     bool g_flat_perspective_world_locked = false;
@@ -1774,7 +1775,7 @@ namespace
                     eye.width, eye.height, eye_position, orientation,
                     g_image_world_position, g_image_world_orientation,
                     tan_left, tan_right, tan_down, tan_up,
-                    g_alpha_blend_enabled);
+                    g_image_zoom_scale, g_alpha_blend_enabled);
             }
         }
         if (!rendered)
@@ -2334,6 +2335,16 @@ void vr_session_set_video_view(float yaw_degrees, float pitch_degrees, float cam
     g_video_view_fov = std::clamp(camera_fov_degrees, 35.0f, 120.0f);
 }
 
+void vr_session_set_image_zoom(float zoom_scale)
+{
+
+    if (std::isfinite(zoom_scale))
+    {
+
+        g_image_zoom_scale = std::clamp(zoom_scale, 0.25f, 4.0f);
+    }
+}
+
 void vr_session_reset_image_anchor(void)
 {
 
@@ -2786,6 +2797,10 @@ void vr_session_set_keyboard(bool, const float*, const float*, float, float)
 }
 
 void vr_session_set_video_view(float, float, float)
+{
+}
+
+void vr_session_set_image_zoom(float)
 {
 }
 

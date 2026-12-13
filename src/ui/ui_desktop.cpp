@@ -99,6 +99,10 @@ namespace
     float g_vr_preview_yaw = 0.0f;
     float g_vr_preview_pitch = 0.0f;
     float g_vr_preview_camera_fov = 90.0f;
+    float g_desktop_image_zoom = 1.0f;
+    ImVec2 g_desktop_image_pan(0.0f, 0.0f);
+    bool g_desktop_image_dragging = false;
+    std::filesystem::path g_desktop_image_zoom_path;
     bool g_video_settings_open = false;
     bool g_request_video_settings_popup = false;
     float g_previous_volume = 1.0f;
@@ -4658,6 +4662,12 @@ bool ui_image_navigate(int direction)
         return false;
     }
 
+    if (browser_view_vr_manga_reader_owns_current_image())
+    {
+
+        return browser_view_vr_click_manga_page_quadrant(direction);
+    }
+
     std::error_code error;
     std::vector<std::filesystem::path> image_paths;
     const std::filesystem::path directory = image_state.path.parent_path();
@@ -4834,7 +4844,7 @@ void ui_desktop_render(GLFWwindow* window)
     log_slow_section("media_player_update", section_start);
 
     const MediaPlayerState& player_state = media_player_get_state();
-    const bool video_loaded = player_state.loaded;
+    bool video_loaded = player_state.loaded;
     const bool playing = video_loaded && !player_state.paused;
     float timeline = player_state.duration_seconds > 0.0
         ? static_cast<float>(player_state.position_seconds / player_state.duration_seconds * 100.0)
@@ -4922,16 +4932,32 @@ void ui_desktop_render(GLFWwindow* window)
     const ImVec2 viewport_max(viewport->Pos.x + width, viewport->Pos.y + height);
     
     const ImageViewerState& image_state = image_viewer_get_state();
+    if (!image_state.loaded)
+    {
+
+        g_desktop_image_zoom = 1.0f;
+        g_desktop_image_pan = ImVec2(0.0f, 0.0f);
+        g_desktop_image_dragging = false;
+        g_desktop_image_zoom_path.clear();
+    }
+    else if (g_desktop_image_zoom_path != image_state.path)
+    {
+
+        g_desktop_image_zoom = 1.0f;
+        g_desktop_image_pan = ImVec2(0.0f, 0.0f);
+        g_desktop_image_dragging = false;
+        g_desktop_image_zoom_path = image_state.path;
+    }
     if (image_state.loaded && image_state.texture != 0 && !vr_session_is_running())
     {
 
         const float image_scale = std::min(1.0f,
             std::min(width / static_cast<float>(image_state.width),
-                     height / static_cast<float>(image_state.height)));
+                     height / static_cast<float>(image_state.height))) * g_desktop_image_zoom;
         const ImVec2 image_size(image_state.width * image_scale,
                                 image_state.height * image_scale);
-        const ImVec2 image_min(viewport_min.x + (width - image_size.x) * 0.5f,
-                               viewport_min.y + (height - image_size.y) * 0.5f);
+        const ImVec2 image_min(viewport_min.x + (width - image_size.x) * 0.5f + g_desktop_image_pan.x,
+                               viewport_min.y + (height - image_size.y) * 0.5f + g_desktop_image_pan.y);
         const ImVec2 image_max(image_min.x + image_size.x, image_min.y + image_size.y);
         draw->AddImage((ImTextureID)(intptr_t)image_state.texture,
                        image_min, image_max);
@@ -5045,8 +5071,9 @@ void ui_desktop_render(GLFWwindow* window)
         ImGui::PopStyleVar(2);
     }
 
+    video_loaded = player_state.loaded;
     const bool video_hovered =
-        !io.WantCaptureMouse &&
+        video_loaded && !image_state.loaded && !io.WantCaptureMouse &&
         !ImGui::IsWindowHovered(ImGuiHoveredFlags_AnyWindow) &&
         !ImGui::IsAnyItemHovered();
 
@@ -5092,7 +5119,7 @@ void ui_desktop_render(GLFWwindow* window)
     const bool pointer_near_bottom = io.MousePos.y >= bottom_target_y - 30.0f || g_video_settings_open;
     const bool bottom_should_show = g_fullscreen
         ? pointer_near_bottom
-        : (!video_loaded || pointer_near_bottom);
+        : ((!video_loaded && !image_state.loaded) || pointer_near_bottom);
     g_bottom_visibility += ((bottom_should_show ? 1.0f : 0.0f) - g_bottom_visibility) * visibility_speed;
 
     const float top_y = -top_height * (1.0f - g_top_visibility);
@@ -5150,6 +5177,62 @@ void ui_desktop_render(GLFWwindow* window)
 
     devices_window_render(&g_device_modal_open, &g_request_device_modal);
     draw_file_explorer_modal();
+
+    if (image_state.loaded && !depth_inference_is_enabled() && !vr_session_is_running())
+    {
+
+        const bool pointer_over_ui = io.WantCaptureMouse ||
+            ImGui::IsWindowHovered(ImGuiHoveredFlags_AnyWindow) || ImGui::IsAnyItemHovered();
+        if (!pointer_over_ui && !io.KeyCtrl && io.MouseWheel != 0.0f)
+        {
+
+            g_desktop_image_zoom = std::clamp(
+                g_desktop_image_zoom * std::pow(1.15f, io.MouseWheel), 0.25f, 4.0f);
+        }
+
+        const float image_scale = std::min(1.0f,
+            std::min(width / static_cast<float>(image_state.width),
+                     height / static_cast<float>(image_state.height))) * g_desktop_image_zoom;
+        const ImVec2 image_size(image_state.width * image_scale,
+                                image_state.height * image_scale);
+        const ImVec2 image_min(viewport_min.x + (width - image_size.x) * 0.5f + g_desktop_image_pan.x,
+                               viewport_min.y + (height - image_size.y) * 0.5f + g_desktop_image_pan.y);
+        const ImVec2 image_max(image_min.x + image_size.x, image_min.y + image_size.y);
+        const bool pointer_over_image = io.MousePos.x >= image_min.x && io.MousePos.x < image_max.x &&
+            io.MousePos.y >= image_min.y && io.MousePos.y < image_max.y;
+        if (!g_desktop_image_dragging && !pointer_over_ui && pointer_over_image &&
+            ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+        {
+
+            g_desktop_image_dragging = true;
+        }
+
+        if (g_desktop_image_dragging)
+        {
+
+            if (io.MouseDown[ImGuiMouseButton_Left] && !pointer_over_ui)
+            {
+
+                g_desktop_image_pan.x += io.MouseDelta.x;
+                g_desktop_image_pan.y += io.MouseDelta.y;
+            }
+            else
+            {
+
+                g_desktop_image_dragging = false;
+            }
+        }
+
+        const float max_pan_x = std::max(0.0f, (image_size.x - width) * 0.5f);
+        const float max_pan_y = std::max(0.0f, (image_size.y - height) * 0.5f);
+        g_desktop_image_pan.x = std::clamp(g_desktop_image_pan.x, -max_pan_x, max_pan_x);
+        g_desktop_image_pan.y = std::clamp(g_desktop_image_pan.y, -max_pan_y, max_pan_y);
+    }
+    else
+    {
+
+        g_desktop_image_dragging = false;
+    }
 }
 
 void ui_apply_style(void)

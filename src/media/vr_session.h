@@ -127,6 +127,7 @@ void vr_session_set_panel(bool visible, const float position[3], const float ori
 void vr_session_set_keyboard(bool visible, const float position[3], const float orientation_xyzw[4],
                              float width_m, float height_m);
 void vr_session_set_video_view(float yaw_degrees, float pitch_degrees, float camera_fov_degrees);
+void vr_session_set_image_zoom(float zoom_scale);
 void vr_session_set_flat_perspective_world_orientation(const float orientation_xyzw[4], bool enabled);
 void vr_session_reset_image_anchor(void);
 void vr_session_render_frame(unsigned int source_texture,

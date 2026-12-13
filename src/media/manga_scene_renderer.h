@@ -87,6 +87,7 @@ bool manga_scene_renderer_render_flat_openxr_eye(unsigned int source_texture,
                                                   float tan_right,
                                                   float tan_down,
                                                   float tan_up,
+                                                  float zoom_scale,
                                                   bool alpha_blend_enabled);
 
 #endif

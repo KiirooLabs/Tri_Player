@@ -24,6 +24,7 @@
 #include "media/vr_preview.h"
 #include "media/media_player.h"
 #include "media/image_viewer.h"
+#include "media/manga_scene_renderer.h"
 #include "media/video_format.h"
 #include "ui/ui_desktop.h"
 #include "browser/browser_view.h"
@@ -113,6 +114,7 @@ std::chrono::steady_clock::time_point g_last_slow_log = {};
 float g_video_view_yaw = 0.0f;
 float g_video_view_pitch = 0.0f;
 float g_video_view_fov = 90.0f;
+float g_flat_image_zoom_scale = 1.0f;
 float g_flat_perspective_world_orientation[4] = {0.0f, 0.0f, 0.0f, 1.0f};
 bool g_flat_perspective_world_orientation_valid = false;
 bool g_flat_perspective_video_was_loaded = false;
@@ -1638,6 +1640,7 @@ void vr_ui_render(void)
         g_flat_perspective_image_was_loaded = false;
         g_flat_perspective_last_file_name[0] = '\0';
         g_flat_perspective_last_image_path.clear();
+        g_flat_image_zoom_scale = 1.0f;
         vr_session_set_flat_perspective_world_orientation(nullptr, false);
     }
     else if (image_active)
@@ -1646,6 +1649,11 @@ void vr_ui_render(void)
         const bool first_image = !g_flat_perspective_image_was_loaded;
         const bool new_image = first_image ||
                                g_flat_perspective_last_image_path != current_image_state.path;
+        if (new_image)
+        {
+
+            g_flat_image_zoom_scale = 1.0f;
+        }
         if (!g_flat_perspective_world_orientation_valid || first_image)
         {
 
@@ -1911,7 +1919,26 @@ void vr_ui_render(void)
         }
     }
 
-    if (!g_panel_visible && !ar_sampling_mode && !keyboard_active && !image_active)
+    if (!g_panel_visible && !ar_sampling_mode && !keyboard_active &&
+        image_active && !manga_scene_renderer_is_enabled())
+    {
+
+        const float left_zoom = std::isfinite(input.left.thumbstick_y) ? input.left.thumbstick_y : 0.0f;
+        const float right_zoom = std::isfinite(input.right.thumbstick_y) ? input.right.thumbstick_y : 0.0f;
+        const float zoom_input = std::fabs(left_zoom) >= std::fabs(right_zoom) ? left_zoom : right_zoom;
+        constexpr float kZoomDeadzone = 0.18f;
+
+        if (std::fabs(zoom_input) > kZoomDeadzone)
+        {
+
+            const float magnitude = (std::fabs(zoom_input) - kZoomDeadzone) / (1.0f - kZoomDeadzone);
+            const float normalized_zoom = std::copysign(magnitude, zoom_input);
+            g_flat_image_zoom_scale = std::clamp(
+                g_flat_image_zoom_scale * std::exp(normalized_zoom * static_cast<float>(input_dt * 1.25f)),
+                0.25f, 4.0f);
+        }
+    }
+    else if (!g_panel_visible && !ar_sampling_mode && !keyboard_active && !image_active)
     {
 
         const float left_zoom = std::isfinite(input.left.thumbstick_y) ? input.left.thumbstick_y : 0.0f;
@@ -1919,7 +1946,7 @@ void vr_ui_render(void)
         const float zoom_input = std::fabs(left_zoom) >= std::fabs(right_zoom) ? left_zoom : right_zoom;
         constexpr float kZoomDeadzone = 0.18f;
         constexpr float kZoomRateDegreesPerSecond = 38.0f;
-        
+
         if (std::fabs(zoom_input) > kZoomDeadzone)
         {
 
@@ -1932,6 +1959,7 @@ void vr_ui_render(void)
         }
     }
     vr_session_set_video_view(g_video_view_yaw, g_video_view_pitch, g_video_view_fov);
+    vr_session_set_image_zoom(g_flat_image_zoom_scale);
 
     float left_x = 0.0f;
     float left_y = 0.0f;

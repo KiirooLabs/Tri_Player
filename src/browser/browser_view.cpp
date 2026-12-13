@@ -19,6 +19,7 @@
 #include "browser/browser_view.h"
 #include "app/app_paths.h"
 #include "ai/depth_inference.h"
+#include "ai/depth_installer.h"
 #include "browser/vr_keyboard_layout.h"
 
 #include "browser/chrome_launcher.h"
@@ -27,6 +28,7 @@
 #include "net/buttplug_server.h"
 #include "core/log.h"
 #include "media/image_viewer.h"
+#include "media/media_player.h"
 #include "media/manga_scene_renderer.h"
 #include "imgui_internal.h"
 
@@ -1223,7 +1225,7 @@ namespace
             }
         }
         g_manga_page_wait_started = std::chrono::steady_clock::now();
-        app_log("browser-manga-control", "Manga page-turn locked until the current page reaches its 2.5D scene");
+        app_log("browser-manga-control", "Manga page-turn locked until the current image is ready");
     }
 
     void mark_manga_page_image_opened(const std::filesystem::path& image_path)
@@ -1235,7 +1237,7 @@ namespace
 
         g_manga_page_waiting_for_scene = true;
         g_manga_page_wait_started = std::chrono::steady_clock::now();
-        app_log("browser-manga-control", "Captured manga image opened flat; page-turn remains locked until its 2.5D scene is ready");
+        app_log("browser-manga-control", "Captured manga image opened; page-turn is waiting for image processing");
     }
 
     void update_manga_page_change_wait(void)
@@ -1244,10 +1246,12 @@ namespace
         if (!g_manga_page_change_pending)
             return;
 
-        if (!depth_inference_is_enabled() || !g_manga_browser_auto_view_enabled)
+        if (!g_manga_browser_auto_view_enabled || !depth_inference_is_enabled())
         {
 
-            clear_manga_page_change_wait("Depth reader was disabled");
+            clear_manga_page_change_wait(g_manga_browser_auto_view_enabled
+                ? "flat image is ready without depth processing"
+                : "manga reader was stopped");
             return;
         }
 
@@ -1451,20 +1455,6 @@ namespace
         if (!g_browser_open.load() || !g_manga_browser_auto_view_enabled)
             return;
 
-        if (!depth_inference_is_enabled())
-        {
-
-            set_manga_reader_focus_emulation(false);
-            g_manga_browser_auto_view_enabled = false;
-            g_manga_last_auto_captured_url.clear();
-            g_manga_open_capture_when_saved = false;
-            clear_manga_page_change_wait("Depth feature was disabled");
-            g_manga_panel_reinspection_pending = false;
-            g_manga_inspection_retry_url.clear();
-            g_manga_inspection_retry_attempts = 0;
-            return;
-        }
-
         if (!cdp_client_is_page_ready())
             return;
 
@@ -1514,7 +1504,7 @@ namespace
             g_manga_last_auto_captured_url = current_url;
             g_manga_open_capture_when_saved = true;
             begin_manga_page_change_wait();
-            app_log("browser-manga-control", "Automatically capturing the next manga page for the hidden VR reader: %s",
+            app_log("browser-manga-control", "Automatically capturing the next manga page for the reader: %s",
                     current_url.c_str());
             start_manga_original_image_capture(selected_image_url, selected_dom_index);
         }
@@ -1549,7 +1539,7 @@ namespace
             if (image_viewer_open(capture_path))
             {
 
-                app_log("browser-image-capture", "Opened the next captured manga page flat while depth inference runs: '%ls'",
+                app_log("browser-image-capture", "Opened the next captured manga page in the image viewer: '%ls'",
                         capture_path.c_str());
                 mark_manga_page_image_opened(capture_path);
             }
@@ -2417,7 +2407,7 @@ void browser_view_open(void)
     g_last_mouse_x = g_last_mouse_y = -1.0f;
 
     start_browser_session();
-    if (g_manga_browser_auto_view_enabled && depth_inference_is_enabled())
+    if (g_manga_browser_auto_view_enabled)
     {
 
         g_page_input_focus.store(true);
@@ -2452,7 +2442,7 @@ void browser_view_open_url(const std::string& url)
 void browser_view_close(void)
 {
 
-    if (g_manga_browser_auto_view_enabled && depth_inference_is_enabled())
+    if (g_manga_browser_auto_view_enabled)
     {
 
         browser_view_hide();
@@ -2514,7 +2504,7 @@ void browser_view_hide(void)
     g_last_mouse_y = -1.0f;
     g_vr_keyboard_active = false;
     g_vr_keyboard_address_editing = false;
-    if (g_manga_browser_auto_view_enabled && depth_inference_is_enabled())
+    if (g_manga_browser_auto_view_enabled)
     {
 
         g_page_input_focus.store(true);
@@ -2626,15 +2616,13 @@ bool browser_view_is_panel_visible(void)
 bool browser_view_vr_manga_auto_view_active(void)
 {
 
-    return g_browser_open.load() && g_manga_browser_auto_view_enabled &&
-           depth_inference_is_enabled();
+    return g_browser_open.load() && g_manga_browser_auto_view_enabled;
 }
 
 bool browser_view_vr_manga_reader_owns_current_image(void)
 {
 
-    if (!browser_view_vr_manga_auto_view_active() ||
-        g_manga_browser_display_image_path.empty())
+    if (g_manga_browser_display_image_path.empty())
     {
 
         return false;
@@ -2672,7 +2660,19 @@ bool browser_view_vr_manga_page_ready(void)
     }
 
     const ImageViewerState& image_state = image_viewer_get_state();
-    return image_state.loaded && manga_scene_renderer_is_open_for_source(image_state.path);
+    if (!image_state.loaded)
+    {
+
+        return false;
+    }
+    if (manga_scene_renderer_is_open_for_source(image_state.path))
+    {
+
+        return true;
+    }
+
+    const DepthInferenceSnapshot depth_state = depth_inference_get_snapshot();
+    return !depth_state.enabled || (depth_state.failed && depth_state.input_path == image_state.path);
 }
 
 bool browser_view_vr_click_manga_page_quadrant(int direction)
@@ -3338,21 +3338,8 @@ void browser_view_draw(ImVec2 size, BrowserRenderSurface surface)
     }
 
     const std::string current_url = current_url_copy();
-    if (!depth_inference_is_enabled())
-    {
-
-        set_manga_reader_focus_emulation(false);
-        g_manga_browser_auto_view_enabled = false;
-        g_manga_last_auto_captured_url.clear();
-        g_manga_open_capture_when_saved = false;
-        clear_manga_page_change_wait("Depth feature was disabled");
-        g_manga_panel_reinspection_pending = false;
-        g_manga_inspection_retry_url.clear();
-        g_manga_inspection_retry_attempts = 0;
-    }
-
     const bool internal_browser_page = is_internal_browser_url(current_url);
-    if (surface == BrowserRenderSurface::VR && page_ready && internal_browser_page)
+    if (page_ready && internal_browser_page)
     {
 
         g_manga_last_auto_inspected_url.clear();
@@ -3360,7 +3347,7 @@ void browser_view_draw(ImVec2 size, BrowserRenderSurface surface)
         g_manga_inspection_retry_attempts = 0;
         g_manga_open_capture_when_saved = false;
     }
-    else if (surface == BrowserRenderSurface::VR && page_ready && !internal_browser_page)
+    else if (page_ready && !internal_browser_page)
     {
 
         maybe_start_manga_page_inspection(current_url);
@@ -3398,11 +3385,11 @@ void browser_view_draw(ImVec2 size, BrowserRenderSurface surface)
 
     const bool manga_inspection_result_is_current_page =
         manga_inspection_has_result && manga_inspection_page_url == current_url;
-    const bool manga_candidate_available = surface == BrowserRenderSurface::VR &&
-        manga_inspection_result_is_current_page && manga_inspection_has_selection &&
-        manga_inspection_selected_accepted && !manga_inspection_selected_url.empty();
-    if (surface == BrowserRenderSurface::VR && manga_inspection_result_is_current_page &&
-        !manga_inspection_active && !manga_candidate_available && depth_inference_is_enabled())
+    const bool manga_candidate_available = manga_inspection_result_is_current_page &&
+        manga_inspection_has_selection && manga_inspection_selected_accepted &&
+        !manga_inspection_selected_url.empty();
+    if (manga_inspection_result_is_current_page &&
+        !manga_inspection_active && !manga_candidate_available)
     {
 
         g_manga_open_capture_when_saved = false;
@@ -3410,7 +3397,7 @@ void browser_view_draw(ImVec2 size, BrowserRenderSurface surface)
         {
 
             g_manga_last_no_candidate_logged_url = current_url;
-            app_log("browser-manga-detect", "No qualifying manga image on the current page; Depth remains enabled while browsing");
+            app_log("browser-manga-detect", "No qualifying manga image was found on the current page");
         }
     }
     else if (manga_candidate_available)
@@ -3419,15 +3406,14 @@ void browser_view_draw(ImVec2 size, BrowserRenderSurface surface)
         g_manga_last_no_candidate_logged_url.clear();
     }
 
-    if (surface == BrowserRenderSurface::VR && depth_inference_is_enabled() &&
-        g_manga_browser_auto_view_enabled && manga_candidate_available &&
+    if (g_manga_browser_auto_view_enabled && manga_candidate_available &&
         !current_url.empty() && g_manga_last_auto_captured_url != current_url &&
         !g_manga_open_capture_when_saved)
     {
 
         g_manga_last_auto_captured_url = current_url;
         g_manga_open_capture_when_saved = true;
-        app_log("browser-manga-control", "Automatically capturing the next manga page for the VR image view: %s",
+        app_log("browser-manga-control", "Automatically capturing the next manga page for the reader: %s",
                 current_url.c_str());
         start_manga_original_image_capture(manga_inspection_selected_url,
                                            manga_inspection_selected_dom_index);
@@ -3527,39 +3513,93 @@ void browser_view_draw(ImVec2 size, BrowserRenderSurface surface)
         std::lock_guard<std::mutex> lock(g_manga_capture_mutex);
         manga_capture_in_progress_for_toolbar = g_manga_capture_in_progress;
     }
-    if (surface == BrowserRenderSurface::VR && manga_inspection_in_progress)
+    if (manga_inspection_in_progress)
     {
 
         ImGui::TextDisabled("Scanning page for manga images...");
         ImGui::SameLine();
     }
-    if (surface == BrowserRenderSurface::VR && depth_inference_is_enabled() &&
-        manga_candidate_available)
+    if (manga_candidate_available || g_manga_browser_auto_view_enabled)
     {
 
+        const bool reader_active = g_manga_browser_auto_view_enabled;
+        const DepthInstallerSnapshot installer_state = depth_installer_get_snapshot();
+        const bool depth_enabled = depth_inference_is_enabled() && installer_state.installed;
         const char* capture_label = manga_capture_in_progress_for_toolbar
-            ? "Capturing..." : "Enable Depth";
+            ? "Capturing..." : (reader_active ? "Stop Reader" :
+                (depth_enabled ? "Enable Depth" : "View Image"));
         ImGui::BeginDisabled(manga_capture_in_progress_for_toolbar || g_manga_open_capture_when_saved);
-        const bool enable_depth_clicked = ImGui::Button(capture_label,
+        const bool reader_button_clicked = ImGui::Button(capture_label,
             ImVec2(116.0f * vr_toolbar_scale, frame_height));
         ImGui::EndDisabled();
         if (ImGui::IsItemHovered())
         {
 
-            ImGui::SetTooltip("Capture the selected manga image, show it flat, then replace it with the depth-processed VR scene.");
+            if (reader_active)
+            {
+
+                ImGui::SetTooltip("Stop automatic webpage manga reading. The currently opened image will remain visible.");
+            }
+            else if (depth_enabled)
+            {
+
+                ImGui::SetTooltip("Capture the selected manga image, show it flat, then replace it with the depth-processed 2.5D scene when ready.");
+            }
+            else if (installer_state.installed)
+            {
+
+                ImGui::SetTooltip("Open the selected webpage image in the flat reader. Enable Depth separately to use 2.5D viewing.");
+            }
+            else if (installer_state.installing)
+            {
+
+                ImGui::SetTooltip("Open the selected webpage image in flat mode. Depth Anything V2 is still installing for optional 2.5D viewing.");
+            }
+            else
+            {
+
+                ImGui::SetTooltip("Open the selected webpage image in flat mode. Want 2.5D viewing? Install Depth Anything V2 from the Depth menu.");
+            }
         }
-        if (enable_depth_clicked)
+        if (reader_button_clicked)
         {
 
-            g_manga_browser_auto_view_enabled = true;
-            g_page_input_focus.store(true);
-            set_manga_reader_focus_emulation(true);
-            g_manga_last_auto_captured_url = current_url;
-            g_manga_open_capture_when_saved = true;
-            begin_manga_page_change_wait();
-            start_manga_original_image_capture(manga_inspection_selected_url,
-                                               manga_inspection_selected_dom_index);
-            app_log("browser-manga-control", "Browser manga auto-view enabled for subsequent page navigation");
+            if (reader_active)
+            {
+
+                g_manga_browser_auto_view_enabled = false;
+                g_manga_browser_display_image_path.clear();
+                g_manga_last_auto_captured_url.clear();
+                g_manga_open_capture_when_saved = false;
+                g_manga_panel_reinspection_pending = false;
+                set_manga_reader_focus_emulation(false);
+                g_page_input_focus.store(false);
+                clear_manga_page_change_wait("Manga reader was stopped");
+                set_local_status("Manga reader stopped. The current image remains open.");
+                app_log("browser-manga-control", "Manga auto-view stopped by the user");
+            }
+            else
+            {
+
+                const MediaPlayerState& media_state = media_player_get_state();
+                if (media_state.available &&
+                    (media_state.loaded || media_state.file_name[0] != '\0' ||
+                     media_state.video_texture != 0))
+                {
+
+                    media_player_stop();
+                }
+                image_viewer_close();
+                g_manga_browser_auto_view_enabled = true;
+                g_page_input_focus.store(true);
+                set_manga_reader_focus_emulation(true);
+                g_manga_last_auto_captured_url = current_url;
+                g_manga_open_capture_when_saved = true;
+                begin_manga_page_change_wait();
+                start_manga_original_image_capture(manga_inspection_selected_url,
+                                                   manga_inspection_selected_dom_index);
+                app_log("browser-manga-control", "Browser manga reader enabled for subsequent page navigation");
+            }
         }
         ImGui::SameLine();
     }
@@ -3802,8 +3842,7 @@ void browser_view_draw(ImVec2 size, BrowserRenderSurface surface)
         manga_capture_saved_path = g_manga_capture_saved_path;
     }
 
-    if (surface == BrowserRenderSurface::VR && g_manga_open_capture_when_saved &&
-        manga_capture_has_result && !manga_capture_in_progress)
+    if (g_manga_open_capture_when_saved && manga_capture_has_result && !manga_capture_in_progress)
     {
 
         g_manga_open_capture_when_saved = false;
@@ -3813,7 +3852,7 @@ void browser_view_draw(ImVec2 size, BrowserRenderSurface surface)
             if (image_viewer_open(manga_capture_saved_path))
             {
 
-                app_log("browser-image-capture", "Opened captured manga image flat while depth inference runs: '%ls'",
+                app_log("browser-image-capture", "Opened captured manga image in the image viewer: '%ls'",
                         manga_capture_saved_path.c_str());
                 mark_manga_page_image_opened(manga_capture_saved_path);
             }
@@ -3838,6 +3877,16 @@ void browser_view_draw(ImVec2 size, BrowserRenderSurface surface)
     {
 
         return;
+    }
+
+    if (!g_manga_browser_auto_view_enabled &&
+        browser_view_vr_manga_reader_owns_current_image())
+    {
+
+        g_manga_browser_auto_view_enabled = true;
+        g_page_input_focus.store(true);
+        set_manga_reader_focus_emulation(true);
+        app_log("browser-manga-control", "Restored the active manga reader state from its currently displayed image");
     }
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));

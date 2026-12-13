@@ -791,6 +791,7 @@ namespace
                                    float tan_right,
                                    float tan_down,
                                    float tan_up,
+                                   float flat_zoom_scale,
                                    bool alpha_blend_enabled)
     {
 
@@ -907,8 +908,10 @@ namespace
         else
         {
 
+            const float zoom_scale = std::clamp(flat_zoom_scale, 0.25f, 4.0f);
             g_gl.uniform_1f(g_uniforms.layer_distance, kBaseDistanceMeters);
-            g_gl.uniform_2f(g_uniforms.plane_size, base_width, kBaseHeightMeters);
+            g_gl.uniform_2f(g_uniforms.plane_size,
+                            base_width * zoom_scale, kBaseHeightMeters * zoom_scale);
             glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(source_texture));
             glDrawArrays(GL_TRIANGLES, 0, 6);
         }
@@ -972,7 +975,7 @@ bool manga_scene_renderer_render_openxr_eye(int output_width,
                                      eye_position, eye_orientation_xyzw,
                                      anchor_position, anchor_orientation_xyzw,
                                      tan_left, tan_right, tan_down, tan_up,
-                                     alpha_blend_enabled);
+                                     1.0f, alpha_blend_enabled);
 }
 
 bool manga_scene_renderer_render_flat_openxr_eye(unsigned int source_texture,
@@ -988,6 +991,7 @@ bool manga_scene_renderer_render_flat_openxr_eye(unsigned int source_texture,
                                                   float tan_right,
                                                   float tan_down,
                                                   float tan_up,
+                                                  float zoom_scale,
                                                   bool alpha_blend_enabled)
 {
 
@@ -996,5 +1000,5 @@ bool manga_scene_renderer_render_flat_openxr_eye(unsigned int source_texture,
                                      eye_position, eye_orientation_xyzw,
                                      anchor_position, anchor_orientation_xyzw,
                                      tan_left, tan_right, tan_down, tan_up,
-                                     alpha_blend_enabled);
+                                     zoom_scale, alpha_blend_enabled);
 }
