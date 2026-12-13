@@ -15,7 +15,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how it works and [docs/devi
 - A GPU/driver with OpenGL 3 support.
 - **To build:** Visual Studio 2022 (or Build Tools) with the *Desktop development with C++* workload and a Windows 10/11 SDK, [CMake](https://cmake.org/) 3.21 or newer, and [Git](https://git-scm.com/).
 - **Optional at runtime:** Google Chrome (Browser panel); an OpenXR runtime such as SteamVR (headset output); a Bluetooth LE adapter (device connections). The Depth Anything V2 installer needs an internet connection for its first-time runtime/model downloads. See-through AR requires an OpenXR runtime that advertises both opaque and alpha-blend modes; the headset/runtime must provide the environment background.
-- **For prebuilt Windows releases:** Microsoft Visual C++ v14 Redistributable (x64), installed separately if it is not already present. [Download the x64 Redistributable](https://aka.ms/vc14/vc_redist.x64.exe).
+- **For prebuilt Windows releases:** Use the online installer. It checks for the Microsoft Visual C++ v14 Redistributable (x64) and offers to download and install it when required. For manually run development builds, you may need to install the [x64 Redistributable](https://aka.ms/vc14/vc_redist.x64.exe) yourself.
 
 ## Building from source
 
@@ -139,7 +139,7 @@ cmake --build build --config Release --target Tri_Player
 
 Replace the example version, channel, and tag with the exact values for the release. The packaging script requires a clean Git working tree and a release tag pointing to the current commit by default, verifies the x64 executable and the pinned libmpv development/runtime files, creates a deterministic core ZIP, and records its SHA-256, size, source commit, pinned upstream mpv asset information, and the minimum Visual C++ runtime version required by the compiler toolset in the manifest. `-AllowDirtyWorkingTree` bypasses the Git cleanliness and tag checks for local packaging tests; the manifest marks those packages `release_ready: false`.
 
-The core ZIP intentionally excludes `mpv-2.dll` and the build-time `mpv.lib`. The manifest pins the upstream `ben-ic/libmpv-win64` static release and the exact runtime DLL checksum; the installer will download and verify that DLL separately before first launch. This core ZIP is an installer payload, not a standalone portable distribution. Until the installer is available, continue using the existing portable ZIP release format described below.
+The core ZIP intentionally excludes `mpv-2.dll` and the build-time `mpv.lib`. The manifest pins the upstream `ben-ic/libmpv-win64` static release and the exact runtime DLL checksum; the installer downloads and verifies that DLL separately before first launch. This ZIP is an installer payload, not a standalone portable distribution, and should not be used as a replacement for the setup executable.
 
 ### Building the online installer
 
@@ -153,19 +153,26 @@ After creating the core package and manifest, run the following from a Windows d
 
 The build script validates the package hash and pinned libmpv metadata, compiles `Tri_Player_Setup_x64.exe`, and adds the setup asset's size and SHA-256 to `release-manifest.json`. For a local package created with `-AllowDirtyWorkingTree`, use `-AllowTestPackage`; the resulting installer is only a build test and cannot install until its exact versioned assets have been published to GitHub Releases.
 
+After a production build, upload these three files from the `release/` directory to the matching GitHub Release:
+
+- `Tri_Player_Setup_x64.exe` — the installer users download and run.
+- `Tri_Player_Core_Windows_x64.zip` — the version-specific application payload downloaded by setup.
+- `release-manifest.json` — package, dependency, version, and SHA-256 metadata.
+
+Do not upload the `release/staging/` directory; it contains intermediate packaging files. GitHub's automatically generated source-code ZIP and tar.gz archives can remain on the release page.
+
 The installer defaults to `%LOCALAPPDATA%\Programs\Tri_Player`. It downloads the version-pinned core ZIP and libmpv runtime, verifies both SHA-256 values, validates the x64 PE files, and then swaps the staged application into place. It preserves unknown files in an existing Tri_Player folder and does not modify `%LOCALAPPDATA%\Tri_Player`. To migrate settings from a portable ZIP installation, choose that existing extracted folder as the install directory; the installer cannot discover a portable folder located elsewhere on the computer. If the Microsoft Visual C++ x64 runtime is missing or older than the compiler toolset requires, setup asks permission to download the latest supported runtime from Microsoft and verifies its Authenticode signature before starting it. Chrome and SteamVR remain optional and are not installed by setup.
 
 Uninstall removes installer-owned program files and shortcuts. It keeps `%LOCALAPPDATA%\Tri_Player` and known legacy settings files by default; the uninstaller provides a separate opt-in checkbox to remove user data, including the MangaCache, Chrome profile, AI runtime, and legacy settings copies.
 
-### Windows x64 beta package
+### Core package contents
 
-Prebuilt Windows beta releases are distributed as portable ZIP archives. Extract the **entire archive** into a folder before running the application. Do not move the executables or DLLs away from one another.
+`Tri_Player_Core_Windows_x64.zip` contains the application payload used by the online installer. It is not a standalone portable release: the installer retrieves the separately pinned `mpv-2.dll` runtime and verifies it against the release manifest.
 
-The Windows x64 package contains:
+The core package contains:
 
 ```text
 Tri_Player.exe
-mpv-2.dll
 README.md
 LICENSE
 THIRD_PARTY_NOTICES.md
@@ -176,23 +183,25 @@ resources/ai/
 ```
 
 - `Tri_Player.exe` is the main application.
-- `mpv-2.dll` provides the libmpv video playback backend.
 - `src/ui/res/` contains the application's interface graphics and icons. Preserve this directory and its relative path.
 - `resources/ai/` contains the PowerShell installer and Python worker used by the optional Depth Anything V2 feature. Preserve both files and their relative paths, even before installing the model.
 - `docs/` contains the architecture, AI licensing, and device documentation.
 - `THIRD_PARTY_LICENSES/` contains collected third-party license texts.
 - `LICENSE` and `THIRD_PARTY_NOTICES.md` provide the project's licensing and attribution information.
 
-The static `.lib` files used during compilation are not runtime dependencies and are not included in the release ZIP.
+The static `.lib` files used during compilation are not runtime dependencies and are not included in the core ZIP.
 
 ### Installation
 
-1. Download the Windows x64 beta ZIP from the [Releases page](https://github.com/KiirooLabs/Tri_Player/releases).
-2. Extract the complete ZIP into a folder.
-3. Install the [Microsoft Visual C++ v14 Redistributable (x64)](https://aka.ms/vc14/vc_redist.x64.exe) if it is not already installed.
-4. Run `Tri_Player.exe`.
+1. Open the [Tri_Player GitHub Releases page](https://github.com/KiirooLabs/Tri_Player/releases).
+2. Download and run **`Tri_Player_Setup_x64.exe`** from the release you want to install.
+3. Choose an installation directory. The default is `%LOCALAPPDATA%\Programs\Tri_Player`.
+4. Allow setup to download and verify the version-specific core package and pinned libmpv runtime. If the required Microsoft Visual C++ x64 runtime is missing or too old, setup will offer to install the supported runtime.
+5. Launch Tri_Player from the Start Menu shortcut. A desktop shortcut can also be selected during setup.
 
-Keep `mpv-2.dll`, `src/ui/res/`, and `resources/ai/` in their original locations relative to the main executable.
+To migrate an existing portable installation, choose that extracted folder as the install directory. The installer cannot automatically discover a portable folder located elsewhere on the computer.
+
+Application data is stored separately under `%LOCALAPPDATA%\Tri_Player` and is preserved during upgrades. Uninstall keeps this data by default; the uninstaller provides a separate opt-in checkbox to remove it.
 
 ### Release source and licensing
 
@@ -227,6 +236,6 @@ See [third_party/mpv/README.md](third_party/mpv/README.md) and [THIRD_PARTY_NOTI
 
 ## In-app update installation
 
-Installed copies can download the version-specific `Tri_Player_Setup_x64.exe` from a compatible GitHub release. The updater requires the release asset's GitHub-provided SHA-256 digest, checks the downloaded file size and x64 PE architecture, and only launches the installer after the digest matches. Portable and development copies continue to use the release page for manual updates rather than creating a second registered installation.
+Installed copies can check for updates from **Help → Check for Updates**; background update checks are also supported. The updater looks for a compatible GitHub release and can display its version, release date, and release notes. When an update is available, the installed copy can download the version-specific `Tri_Player_Setup_x64.exe`. The updater requires the release asset's GitHub-provided SHA-256 digest, checks the downloaded file size and x64 PE architecture, and only launches the installer after the digest matches. Portable and development copies continue to use the release page for manual updates rather than creating a second registered installation.
 
 When the user confirms **Install and Restart**, Tri_Player launches the verified setup executable with `/TRIPLAYERUPDATE` and then performs its normal orderly shutdown. Update-mode setup waits briefly for the player process to exit before replacing the installed files. Normal manual installer launches retain the existing retry/cancel behavior when Tri_Player is still running.
