@@ -2598,8 +2598,7 @@ void vr_session_render_frame(unsigned int source_texture,
     if (g_alpha_blend_enabled)
     {
 
-        projection_layer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT |
-                                      XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
+        projection_layer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
     }
 
     projection_layer.space = g_space;

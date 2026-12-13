@@ -734,6 +734,12 @@ namespace
             frag_color.rgb = mix(frag_color.rgb, vec3(1.0), pointer_center);
             frag_color.a = max(frag_color.a, max(pointer_rim, pointer_center));
         }
+
+        if (u_xr_view != 0 && u_alpha_blend != 0)
+        {
+
+            frag_color.rgb *= frag_color.a;
+        }
     }
     )GLSL";
 

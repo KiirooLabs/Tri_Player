@@ -848,7 +848,17 @@ namespace
         {
 
             glEnable(GL_BLEND);
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            if (g_gl.blend_func_separate)
+            {
+
+                g_gl.blend_func_separate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
+                                         GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            }
+            else
+            {
+
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            }
         }
         else
         {
