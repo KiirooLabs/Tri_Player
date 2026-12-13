@@ -34,14 +34,14 @@ The isolated inference environment uses the following pinned runtime and package
 |---|---|---|
 | Python | 3.12.16 | Python Software Foundation License |
 | uv | 0.13.14 | Apache-2.0 |
-| PyTorch | 2.15.0+cu132 | BSD-3-Clause |
+| PyTorch | 2.15.0 (accelerator-selected wheel) | BSD-3-Clause |
 | Transformers | 5.27.0 | Apache-2.0 |
 | SafeTensors | 0.8.0 | Apache-2.0 |
 | Pillow | 13.0.0 | MIT-CMU |
 | Hugging Face Hub | 2.7.0 | Apache-2.0 |
 | NumPy | 2.5.5 | BSD-3-Clause |
 
-The CUDA-enabled PyTorch distribution is used when a supported NVIDIA accelerator is available. CPU inference is the fallback.
+The installer asks uv to select a supported PyTorch accelerator package automatically. At runtime the worker selects CUDA first, then Intel XPU when available, and otherwise CPU inference.
 
 The above is the explicitly selected runtime package set, not a complete inventory of every transitive dependency or bundled native library. The resolved environment must be inventoried separately before redistribution.
 
@@ -64,7 +64,7 @@ Third-party license and attribution obligations must be retained independently.
 3. Verify downloaded files against recorded hashes before marking installation complete.
 4. Record the installed runtime versions and resolved dependency inventory.
 5. Preserve license texts, copyright notices, and attribution for the model and all applicable packages.
-6. Record the selected PyTorch build and CUDA runtime components, including applicable NVIDIA redistribution notices.
+6. Record the selected PyTorch build and any accelerator runtime components, including applicable NVIDIA CUDA or Intel XPU notices.
 7. Do not redistribute the model checkpoint, Python packages, or native runtime components without checking their individual redistribution terms.
 8. Do not silently change model variants, checkpoint revisions, package versions, or runtime backends.
 9. Keep model installation, updates, and removal separate from user-created depth maps and other user data.
@@ -84,7 +84,7 @@ Third-party license and attribution obligations must be retained independently.
 | NumPy | BSD-3-Clause | Preserve notices |
 | uv | Apache-2.0 | Preserve notices |
 | Transitive dependencies | Resolved through the pinned environment | Generate complete license/SBOM inventory |
-| CUDA runtime components | NVIDIA-provided runtime libraries | Review exact installed component licenses and redistribution terms |
+| Accelerator runtime components | NVIDIA CUDA or Intel XPU libraries, when selected by the PyTorch installation | Review exact installed component licenses and redistribution terms |
 
 A complete release inventory should be generated from the actual installed environment rather than relying solely on this direct-dependency table.
 

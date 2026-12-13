@@ -1,0 +1,234 @@
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -15,7 +15,7 @@
+ - A GPU/driver with OpenGL 3 support.
+ - **To build:** Visual Studio 2022 (or Build Tools) with the *Desktop development with C++* workload and a Windows 10/11 SDK, [CMake](https://cmake.org/) 3.21 or newer, and [Git](https://git-scm.com/).
+ - **Optional at runtime:** Google Chrome (Browser panel); an OpenXR runtime such as SteamVR (headset output); a Bluetooth LE adapter (device connections). The Depth Anything V2 installer needs an internet connection for its first-time runtime/model downloads. See-through AR requires an OpenXR runtime that advertises both opaque and alpha-blend modes; the headset/runtime must provide the environment background.
+-- **For prebuilt Windows releases:** Microsoft Visual C++ v14 Redistributable (x64), installed separately if it is not already present. [Download the x64 Redistributable](https://aka.ms/vc14/vc_redist.x64.exe).
++- **For official Windows installer releases:** Setup checks for the required Microsoft Visual C++ v14 x64 runtime and offers to download and install a supported runtime from Microsoft if it is missing or too old. Source-built executables may require the runtime to be installed separately. [Download the x64 Redistributable](https://aka.ms/vc14/vc_redist.x64.exe).
+ 
+ ## Building from source
+ 
+@@ -98,7 +98,7 @@
+ 
+ ### Application data
+ 
+-On Windows, writable application data is stored separately from the program files in `%LOCALAPPDATA%\Tri_Player`. This includes the ImGui layout, device settings, explorer and browser bookmarks, diagnostics, and device calibration CSV files. On first startup, existing files in the previous working-directory, executable-directory, or roaming-AppData locations are copied into the new directory when the destination does not already exist. The original files are left in place.
++On Windows, writable application data is stored separately from the program files in `%LOCALAPPDATA%\Tri_Player`. It includes the ImGui layout (`imgui.ini`), device settings (`devices.ini`), explorer and Browser bookmarks, diagnostic log, update-check cache, and Keon calibration CSV files. The Chrome profile, optional Depth Anything V2 runtime/model, and temporary Browser manga cache are also stored below this directory. The manga capture cache is cleared during orderly application shutdown. On first startup, legacy files are copied from previous working-directory, executable-directory, or roaming-AppData locations when the destination does not already exist; original files are left in place.
+ 
+ ### Application version metadata
+ 
+@@ -132,14 +132,14 @@
+ The installer pipeline uses a version-specific `Tri_Player_Core_Windows_x64.zip` plus a separate `release-manifest.json`. Generate these files from a clean Release build with:
+ 
+ ```powershell
+-cmake -S . -B build -DTRI_PLAYER_ENABLE_LIBMPV=ON -DTRI_PLAYER_VERSION=0.1.0-beta.1 -DTRI_PLAYER_CHANNEL=beta -DTRI_PLAYER_RELEASE_TAG=v0.1.0-beta.1
++cmake -S . -B build -DTRI_PLAYER_ENABLE_LIBMPV=ON -DTRI_PLAYER_VERSION=1.2.3-beta.1 -DTRI_PLAYER_CHANNEL=beta -DTRI_PLAYER_RELEASE_TAG=v1.2.3-beta.1
+ cmake --build build --config Release --target Tri_Player
+ .\tools\package-release.ps1
+ ```
+ 
+ Replace the example version, channel, and tag with the exact values for the release. The packaging script requires a clean Git working tree and a release tag pointing to the current commit by default, verifies the x64 executable and the pinned libmpv development/runtime files, creates a deterministic core ZIP, and records its SHA-256, size, source commit, pinned upstream mpv asset information, and the minimum Visual C++ runtime version required by the compiler toolset in the manifest. `-AllowDirtyWorkingTree` bypasses the Git cleanliness and tag checks for local packaging tests; the manifest marks those packages `release_ready: false`.
+ 
+-The core ZIP intentionally excludes `mpv-2.dll` and the build-time `mpv.lib`. The manifest pins the upstream `ben-ic/libmpv-win64` static release and the exact runtime DLL checksum; the installer will download and verify that DLL separately before first launch. This core ZIP is an installer payload, not a standalone portable distribution. Until the installer is available, continue using the existing portable ZIP release format described below.
++The core ZIP intentionally excludes `mpv-2.dll` and the build-time `mpv.lib`. The manifest pins the upstream `ben-ic/libmpv-win64` static release and the exact runtime DLL checksum; setup downloads and verifies that DLL separately before first launch. The core ZIP is an installer payload, not a standalone or portable distribution. Do not offer or use it as a manual extraction package.
+ 
+ ### Building the online installer
+ 
+@@ -153,46 +153,20 @@
+ 
+ The build script validates the package hash and pinned libmpv metadata, compiles `Tri_Player_Setup_x64.exe`, and adds the setup asset's size and SHA-256 to `release-manifest.json`. For a local package created with `-AllowDirtyWorkingTree`, use `-AllowTestPackage`; the resulting installer is only a build test and cannot install until its exact versioned assets have been published to GitHub Releases.
+ 
+-The installer defaults to `%LOCALAPPDATA%\Programs\Tri_Player`. It downloads the version-pinned core ZIP and libmpv runtime, verifies both SHA-256 values, validates the x64 PE files, and then swaps the staged application into place. It preserves unknown files in an existing Tri_Player folder and does not modify `%LOCALAPPDATA%\Tri_Player`. To migrate settings from a portable ZIP installation, choose that existing extracted folder as the install directory; the installer cannot discover a portable folder located elsewhere on the computer. If the Microsoft Visual C++ x64 runtime is missing or older than the compiler toolset requires, setup asks permission to download the latest supported runtime from Microsoft and verifies its Authenticode signature before starting it. Chrome and SteamVR remain optional and are not installed by setup.
++After both scripts finish, the files to attach to the GitHub release are `Tri_Player_Setup_x64.exe`, `Tri_Player_Core_Windows_x64.zip`, and `release-manifest.json`. Upload the three files from the top level of the `release/` directory. Do not upload `release/staging/`; it is an optional intermediate copy created by `package-release.ps1 -KeepStaging`. GitHub creates the source-code archives automatically.
++
++The installer is per-user and defaults to `%LOCALAPPDATA%\Programs\Tri_Player`; it does not require administrator elevation. It downloads the version-pinned core ZIP and libmpv runtime, verifies their SHA-256 values, validates the x64 PE files, and then swaps the staged application into place. It preserves unknown files in an existing Tri_Player folder and does not modify `%LOCALAPPDATA%\Tri_Player`. To migrate settings from a legacy portable folder, select that existing extracted folder as the install directory; setup does not search the computer for portable folders. If the Microsoft Visual C++ x64 runtime is missing or older than the compiler toolset requires, setup asks permission to download the latest supported runtime from Microsoft and verifies its Authenticode signature before starting it. Setup creates a Start Menu shortcut, optionally creates a desktop shortcut, and registers the app in the current user's Windows installed-apps list. Chrome and SteamVR remain optional and are not installed by setup. An internet connection is required to download the release files and runtime.
+ 
+ Uninstall removes installer-owned program files and shortcuts. It keeps `%LOCALAPPDATA%\Tri_Player` and known legacy settings files by default; the uninstaller provides a separate opt-in checkbox to remove user data, including the MangaCache, Chrome profile, AI runtime, and legacy settings copies.
+ 
+-### Windows x64 beta package
+-
+-Prebuilt Windows beta releases are distributed as portable ZIP archives. Extract the **entire archive** into a folder before running the application. Do not move the executables or DLLs away from one another.
+-
+-The Windows x64 package contains:
+-
+-```text
+-Tri_Player.exe
+-mpv-2.dll
+-README.md
+-LICENSE
+-THIRD_PARTY_NOTICES.md
+-THIRD_PARTY_LICENSES/
+-docs/
+-src/ui/res/
+-resources/ai/
+-```
+-
+-- `Tri_Player.exe` is the main application.
+-- `mpv-2.dll` provides the libmpv video playback backend.
+-- `src/ui/res/` contains the application's interface graphics and icons. Preserve this directory and its relative path.
+-- `resources/ai/` contains the PowerShell installer and Python worker used by the optional Depth Anything V2 feature. Preserve both files and their relative paths, even before installing the model.
+-- `docs/` contains the architecture, AI licensing, and device documentation.
+-- `THIRD_PARTY_LICENSES/` contains collected third-party license texts.
+-- `LICENSE` and `THIRD_PARTY_NOTICES.md` provide the project's licensing and attribution information.
+-
+-The static `.lib` files used during compilation are not runtime dependencies and are not included in the release ZIP.
+-
+-### Installation
+-
+-1. Download the Windows x64 beta ZIP from the [Releases page](https://github.com/KiirooLabs/Tri_Player/releases).
+-2. Extract the complete ZIP into a folder.
+-3. Install the [Microsoft Visual C++ v14 Redistributable (x64)](https://aka.ms/vc14/vc_redist.x64.exe) if it is not already installed.
+-4. Run `Tri_Player.exe`.
+-
+-Keep `mpv-2.dll`, `src/ui/res/`, and `resources/ai/` in their original locations relative to the main executable.
++### Installing an official Windows release
++
++1. Open the [Tri_Player GitHub Releases page](https://github.com/KiirooLabs/Tri_Player/releases).
++2. Download `Tri_Player_Setup_x64.exe` from the release you want and run it.
++3. Choose the installation directory. The default is `%LOCALAPPDATA%\Programs\Tri_Player`.
++4. Optionally select the desktop shortcut during setup. A Start Menu shortcut is created automatically.
++
++The online installer downloads the matching core package and pinned libmpv runtime, verifies them, and installs the application. Setup checks the Microsoft Visual C++ x64 runtime and offers to install it when required. The core ZIP and release manifest are supporting release assets; the core ZIP is not intended to be extracted and launched manually. GitHub's automatically generated source archives are not application installers.
+ 
+ ### Release source and licensing
+ 
+@@ -225,8 +199,12 @@
+ 
+ See [third_party/mpv/README.md](third_party/mpv/README.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for further details.
+ 
+-## In-app update installation
+-
+-Installed copies can download the version-specific `Tri_Player_Setup_x64.exe` from a compatible GitHub release. The updater requires the release asset's GitHub-provided SHA-256 digest, checks the downloaded file size and x64 PE architecture, and only launches the installer after the digest matches. Portable and development copies continue to use the release page for manual updates rather than creating a second registered installation.
+-
+-When the user confirms **Install and Restart**, Tri_Player launches the verified setup executable with `/TRIPLAYERUPDATE` and then performs its normal orderly shutdown. Update-mode setup waits briefly for the player process to exit before replacing the installed files. Normal manual installer launches retain the existing retry/cancel behavior when Tri_Player is still running.
++## In-app update checker and installation
++
++Open **Help → Check for Updates** to query the public GitHub Releases list. The request runs on a worker thread so the main application remains responsive. Stable builds ignore prereleases; beta and development builds can see both stable and prerelease versions. The checker compares semantic versions and displays the available version, channel, publication date, and release notes.
++
++Successful results are cached in `%LOCALAPPDATA%\Tri_Player\update_check.json` for 24 hours. Select **Check Again** to bypass the cache and query GitHub immediately. The checker does not silently install updates.
++
++In-app installation is enabled only when the running executable is in the directory registered by the Tri_Player installer. Portable and development copies can open the release page on GitHub but cannot start an in-app installation. The selected GitHub release must contain `Tri_Player_Setup_x64.exe` with a valid GitHub-provided SHA-256 digest. The updater downloads the installer to a temporary directory, checks its size, x64 PE architecture, and SHA-256 digest, and only then offers **Install and Restart**.
++
++After the user confirms **Install and Restart**, Tri_Player launches the verified setup executable with `/TRIPLAYERUPDATE` and performs its normal orderly shutdown. Update-mode setup waits for the player process to exit before replacing the installed files. A normal manual installer launch instead asks the user to close the running application and offers retry/cancel behavior.
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -11,6 +11,7 @@
+ - Device drivers do not include UI code or call one another.
+ - `net/live_input` is the one module that calls several drivers (Keon, PowerBlow, PowerShot) directly; it also calls into `script_playback` to arbitrate control (see [Live Buttplug input](#live-buttplug-input)).
+ - `browser/` owns Chrome lifecycle, CDP, capture, and the desktop/VR Browser surfaces. Its hidden manga-reader path integrates with `ai/depth_inference`, `media/image_viewer`, and `media/manga_scene_renderer`; Browser session startup also starts the loopback Buttplug server. It does not call device-driver APIs directly.
++- `update/` owns GitHub release discovery, cached update metadata, verified installer downloads, and the handoff to the separate Windows installer.
+ - The Keon uses `ble_backend.h`, the existing single-device low-latency path.
+ - PowerBlow and PowerShot use `ble_aux.h`, with separate `BleAuxConnection` handles backed by a shared auxiliary scanner/pool.
+ - BLE backends do not depend on the device drivers or funscript parser.
+@@ -39,7 +40,7 @@
+ 
+ ## Media playback and script scheduling
+ 
+-The media browser lists videos from selected drives/folders, displays Windows-generated thumbnails, marks videos with a same-name `.funscript` sidecar, and stores saved folders in `bookmarks.txt` next to the executable. This file is user state; preserve it when retaining saved media-folder bookmarks. Website bookmarks for the Browser panel are stored separately in `browser_bookmarks.txt`, also next to the executable. Paths use `std::filesystem::path`; conversion to UTF-8 is done at API boundaries so non-ANSI filenames remain usable. Audio output and video-format controls are available from the desktop UI / Video Settings panel.
++The media browser lists videos from selected drives/folders, displays Windows-generated thumbnails, marks videos with a same-name `.funscript` sidecar, and stores saved folders in `bookmarks.txt` under `%LOCALAPPDATA%\Tri_Player\`. Website bookmarks for the Browser panel are stored separately in `browser_bookmarks.txt` in the same user-data directory. These files are user state and are kept separate from the installed program files. Paths use `std::filesystem::path`; conversion to UTF-8 is done at API boundaries so non-ANSI filenames remain usable. Audio output and video-format controls are available from the desktop UI / Video Settings panel.
+ 
+ The desktop **View → Fullscreen** command and double-click fullscreen gesture target the monitor currently occupied by the application window. When the window spans multiple displays, the monitor with the largest window overlap is selected (the window-center monitor breaks ties); if the window is fully off-screen, the nearest monitor is used. Exiting fullscreen restores the original window position and size. The desktop UI also persists its main ImGui layout in `imgui.ini` by default. Its **Video Settings → Interface → GUI scale** control scales desktop text, widget spacing, and fixed-size desktop panels from 75% to 300%, providing extra headroom for high-DPI and 4K displays. The slider keeps a temporary value while dragged and applies the new scale only after release, avoiding repeated style/font rescaling during the interaction. As a backup when the settings controls are clipped or off-screen, **Ctrl + mouse wheel** changes the desktop GUI scale in 5% steps; fractional wheel input is accumulated, and using the shortcut automatically brings the Video Settings popup back into view. After a slider or Reset change, a centered confirmation modal asks whether to keep it or revert; the modal is rendered using the previous GUI scale so it remains readable and easy to operate after a large scale change. The Video Settings popup remains open as the modal's parent and stays visible behind the prompt, allowing the user to inspect whether the newly scaled settings panel is clipped or extends off-screen before keeping or reverting the change. Ctrl+wheel is an emergency shortcut and applies each 5% change immediately without opening the confirmation modal; it still brings Video Settings into view so the user can inspect the result. The GUI scale is session-only and always starts at 100% on each launch; changing it does not create or update a preference file. The shortcut is available only while the desktop application window is focused and no text input is active; without Ctrl held, the mouse wheel retains its normal behavior (including desktop VR-preview FOV adjustment). The scale does not affect the video texture or the independently rendered OpenXR panel/headset output. The unknown-format Mono fallback is a session-only Video Settings toggle: it starts Off on every launch and is never read from or written to a preference file.
+ 
+@@ -95,7 +96,7 @@
+ - **PowerBlow:** uses one `BleAuxConnection` and a worker for intensity/release writes, battery reads, and notification consumption.
+ - **PowerShot:** uses one `BleAuxConnection` and a worker for motor writes, battery reads, and notification consumption.
+ 
+-The desktop Devices window has a separate serialized device-operation worker for connect/disconnect requests. It copies the selected scan result before queuing the operation and publishes completion back to the UI. This prevents long GATT connection operations from blocking the render loop. PowerBlow and PowerShot share one auxiliary scanner, so their scans are mutually exclusive; Keon scanning uses the separate primary path. The desktop remembers selected devices (stored in `devices.ini` under `%APPDATA%\Tri_Player\`, falling back to the working directory) and attempts an ordered auto-connect pass (PowerBlow, PowerShot, Keon) against those remembered identities. If a remembered device is not found before the scan stage times out, the pass moves on.
++The desktop Devices window has a separate serialized device-operation worker for connect/disconnect requests. It copies the selected scan result before queuing the operation and publishes completion back to the UI. This prevents long GATT connection operations from blocking the render loop. PowerBlow and PowerShot share one auxiliary scanner, so their scans are mutually exclusive; Keon scanning uses the separate primary path. The desktop remembers selected devices in `devices.ini` under `%LOCALAPPDATA%\Tri_Player\` and attempts an ordered auto-connect pass (PowerBlow, PowerShot, Keon) against those remembered identities. On first startup, an older `devices.ini` under `%APPDATA%\Tri_Player\` or in the previous working/executable directory is copied into the new user-data directory when no destination file exists. If a remembered device is not found before the scan stage times out, the pass moves on.
+ 
+ The desktop device cards expose scan/connect/disconnect and live state. The Keon card includes a manual position slider and battery; PowerBlow displays current position, requested intensity, battery, release/cooldown state; PowerShot shows battery and a toggle for its desktop video-analysis debug overlay. That overlay can appear over normal desktop playback or the optional desktop VR projection preview, but is never part of the OpenXR headset image. The playback bar provides the PowerBlow and PowerShot maximum-intensity controls. Keon calibration/lead-trim and PowerShot manual/funscript-position modes remain available through driver APIs, but are not exposed as controls in the current desktop UI.
+ 
+@@ -129,6 +130,18 @@
+ - `browser_view.*` draws the panel on three surfaces: desktop, desktop fullscreen (when the page enters its own fullscreen mode), and the VR panel. While the desktop Browser is shown, the native Chrome window is kept directly behind the Tri_Player window.
+ 
+ In VR, the Browser is its own spatial window with a pose independent of the main VR menu. Holding the trigger on its header enters point-to-place mode: the panel follows the controller aim ray at a set depth (adjustable with the thumbstick, 0.65–4 m) and always faces the headset. Text entry uses an in-app VR keyboard drawn on the same Browser quad. It inherits the Browser window's existing physical scale; grabbing the keyboard header moves it around the user, and either thumbstick moves it closer or farther. When text entry ends, the Browser quad returns to its saved pose. The Browser also supports trigger-drag text selection in editable webpage input/textarea fields and in the address bar. The selected range is retained and visibly highlighted while the VR keyboard is open; typing replaces the selected range, while normal caret editing remains available when there is no selection. This is implemented for editable text controls, not arbitrary webpage text selection.
++
++## GitHub update discovery and installer handoff
++
++The **Help → Check for Updates** command asks `update_service` to query the public GitHub Releases API. The request and response parsing run on a worker thread so the UI stays responsive. Draft releases are ignored. Semantic versions are compared against the running build; the `stable` channel filters out GitHub prereleases and tags with a SemVer prerelease suffix, while `beta` and `dev` builds can consider both stable and prerelease releases. The selected release metadata includes its tag, channel, publication date, release notes, page URL, and installer asset details.
++
++A successful result is cached in `%LOCALAPPDATA%\Tri_Player\update_check.json` for 24 hours. **Check Again** forces a fresh request rather than using the cached result. The cache is scoped to the current application version and channel.
++
++The updater considers a copy eligible for in-app installation only when its executable directory matches the per-user install directory registered at `HKCU\Software\KiirooLabs\Tri_Player`. A portable or development executable can display the release information and open its GitHub page, but it cannot install over or register itself as a second application.
++
++For installation, the selected release must contain an uploaded `Tri_Player_Setup_x64.exe` asset at the expected tag download URL, with a valid GitHub SHA-256 digest and a usable file size. The updater downloads the installer to a temporary directory and verifies the byte count, x64 PE architecture, and SHA-256 before exposing **Install and Restart**. It does not overwrite the running application directly.
++
++After confirmation, the application starts the verified setup program with `/TRIPLAYERUPDATE` and proceeds through normal orderly shutdown. Update-mode setup waits for the player process to exit (up to 60 seconds) before replacing the installed files. A normal manual setup launch instead asks the user to close a running Tri_Player instance and provides retry/cancel behavior.
+ 
+ ## Video format, desktop projection, and headset output
+ 
+@@ -191,7 +204,7 @@
+ - `mpv_render_context_report_swap()` is called on every swap by default. Set `TRI_PLAYER_REPORT_EVERY_SWAP=0` to report only swaps associated with a rendered video frame.
+ - `BLOCK_FOR_TARGET_TIME` defaults to 0 because the application loop is paced by vsync and reports swaps to mpv. `TRI_PLAYER_MPV_BLOCK=1` enables blocking behaviour for comparison.
+ - Hardware decoding defaults to `auto`; `TRI_PLAYER_HWDEC` can override it. The active decoder and any software fallback are logged when diagnostic logging is enabled.
+-- mpv warnings/errors are forwarded to `tri_player.log` only while diagnostic logging is enabled in Video Settings. When logging is off, the application does not subscribe to libmpv log messages. `TRI_PLAYER_MPV_LOG` controls the minimum level while enabled (default `warn`), and `TRI_PLAYER_MPV_OPTS` can supply extra `key=value;...` options.
++- mpv warnings/errors are forwarded to the user-data `tri_player.log` only while diagnostic logging is enabled in Video Settings. On Windows, this is `%LOCALAPPDATA%\Tri_Player\tri_player.log`. When logging is off, the application does not subscribe to libmpv log messages. `TRI_PLAYER_MPV_LOG` controls the minimum level while enabled (default `warn`), and `TRI_PLAYER_MPV_OPTS` can supply extra `key=value;...` options.
+ 
+ When diagnostic logging is enabled, OpenXR frame timing is reported every five seconds. When supported, eight asynchronous OpenGL timer-query slots collect per-eye GPU timings without waiting for query completion; CPU timings are also collected. The VR preview and PBO readback paths likewise keep GL work on the context-owning render thread.
+ 
+@@ -220,7 +233,7 @@
+ 
+ ## Diagnostics and reverse engineering
+ 
+-- Diagnostic logging defaults **off** on every launch. The right-aligned **Logging: OFF/ON** button beside **Detect again** in desktop Video Settings toggles it for the current session; the choice is not persisted. When off, the `app_log()` macro skips message-argument evaluation and formatting, no log-buffer lock or file write occurs, and libmpv log-message subscription is disabled. When on, module-tagged diagnostics are appended to `tri_player.log` in the working directory.
++- Diagnostic logging defaults **off** on every launch. The right-aligned **Logging: OFF/ON** button beside **Detect again** in desktop Video Settings toggles it for the current session; the choice is not persisted. When off, the `app_log()` macro skips message-argument evaluation and formatting, no log-buffer lock or file write occurs, and libmpv log-message subscription is disabled. When on, module-tagged diagnostics are appended to `%LOCALAPPDATA%\Tri_Player\tri_player.log` on Windows.
+ - Live Buttplug input logs under the `bp` and `live` log modules (handshake, each `LinearCmd`, stop/disconnect) when diagnostic logging is enabled.
+ - Keon write latency/failure counts and battery are available through `keon2_get_stats()`.
+ - PowerBlow/PowerShot status structures expose connection, output, battery, and recent notification information.
+diff --git a/docs/AI_MODELS_AND_LICENSES.md b/docs/AI_MODELS_AND_LICENSES.md
+--- a/docs/AI_MODELS_AND_LICENSES.md
++++ b/docs/AI_MODELS_AND_LICENSES.md
+@@ -34,14 +34,14 @@
+ |---|---|---|
+ | Python | 3.12.16 | Python Software Foundation License |
+ | uv | 0.13.14 | Apache-2.0 |
+-| PyTorch | 2.15.0+cu132 | BSD-3-Clause |
++| PyTorch | 2.15.0 (accelerator-selected wheel) | BSD-3-Clause |
+ | Transformers | 5.27.0 | Apache-2.0 |
+ | SafeTensors | 0.8.0 | Apache-2.0 |
+ | Pillow | 13.0.0 | MIT-CMU |
+ | Hugging Face Hub | 2.7.0 | Apache-2.0 |
+ | NumPy | 2.5.5 | BSD-3-Clause |
+ 
+-The CUDA-enabled PyTorch distribution is used when a supported NVIDIA accelerator is available. CPU inference is the fallback.
++The installer asks uv to select a supported PyTorch accelerator package automatically. At runtime the worker selects CUDA first, then Intel XPU when available, and otherwise CPU inference.
+ 
+ The above is the explicitly selected runtime package set, not a complete inventory of every transitive dependency or bundled native library. The resolved environment must be inventoried separately before redistribution.
+ 
+@@ -64,7 +64,7 @@
+ 3. Verify downloaded files against recorded hashes before marking installation complete.
+ 4. Record the installed runtime versions and resolved dependency inventory.
+ 5. Preserve license texts, copyright notices, and attribution for the model and all applicable packages.
+-6. Record the selected PyTorch build and CUDA runtime components, including applicable NVIDIA redistribution notices.
++6. Record the selected PyTorch build and any accelerator runtime components, including applicable NVIDIA CUDA or Intel XPU notices.
+ 7. Do not redistribute the model checkpoint, Python packages, or native runtime components without checking their individual redistribution terms.
+ 8. Do not silently change model variants, checkpoint revisions, package versions, or runtime backends.
+ 9. Keep model installation, updates, and removal separate from user-created depth maps and other user data.
+@@ -84,7 +84,7 @@
+ | NumPy | BSD-3-Clause | Preserve notices |
+ | uv | Apache-2.0 | Preserve notices |
+ | Transitive dependencies | Resolved through the pinned environment | Generate complete license/SBOM inventory |
+-| CUDA runtime components | NVIDIA-provided runtime libraries | Review exact installed component licenses and redistribution terms |
++| Accelerator runtime components | NVIDIA CUDA or Intel XPU libraries, when selected by the PyTorch installation | Review exact installed component licenses and redistribution terms |
+ 
+ A complete release inventory should be generated from the actual installed environment rather than relying solely on this direct-dependency table.
+ 
+diff --git a/third_party/README.md b/third_party/README.md
+--- a/third_party/README.md
++++ b/third_party/README.md
+@@ -11,7 +11,11 @@
+   mpv/     Windows libmpv package (mpv.lib + mpv-2.dll); see mpv/README.md
+ ```
+ 
+-git clone --branch v1.91.9b --depth 1 https://github.com/ocornut/imgui.git .
++From the repository root, clone the pinned Dear ImGui version with:
++
++```powershell
++git clone --branch v1.91.9b --depth 1 https://github.com/ocornut/imgui.git third_party/imgui
++```
+ 
+ GLFW 3.4, IXWebSocket v12.1.0 and nlohmann/json 3.12.0 are fetched by CMake. On
+ Windows, the Khronos OpenXR SDK (release-1.1.65) is also fetched by CMake.
