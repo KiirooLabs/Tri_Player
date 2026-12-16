@@ -193,6 +193,7 @@ namespace
     int g_browser_fullscreen_previous_width = 1280;
     int g_browser_fullscreen_previous_height = 800;
     bool g_drawing_vr_panel = false;
+    bool g_drawing_vr_playback_bar = false;
     bool g_webxr_suspended = false;
     bool g_vr_panel_play_requested = false;
     bool g_vr_ar_settings_open = false;
@@ -202,6 +203,8 @@ namespace
     float g_vr_ar_pending_samples[3][3] = {};
     float g_vr_ar_pending_sample_radii[3] = {};
 
+    constexpr float kVrPlaybackUiScale = 1.20f;
+    constexpr float kVrPlaybackBottomPadding = 24.0f;
     constexpr float kMinGuiScale = 0.75f;
     constexpr float kMaxGuiScale = 3.00f;
 
@@ -578,7 +581,26 @@ namespace
     float ui_scale_for_current_context(float value)
     {
 
-        return value * (g_drawing_vr_panel ? 1.0f : g_gui_scale);
+        const float context_scale = g_drawing_vr_panel
+            ? (g_drawing_vr_playback_bar ? kVrPlaybackUiScale : 1.0f)
+            : g_gui_scale;
+        return value * context_scale;
+    }
+
+    void add_playback_bar_text(ImDrawList* draw_list, const ImVec2& position,
+                               ImU32 color, const char* text)
+    {
+
+        if (g_drawing_vr_playback_bar)
+        {
+
+            draw_list->AddText(ImGui::GetFont(), ImGui::GetFontSize(), position, color, text);
+        }
+        else
+        {
+
+            draw_list->AddText(position, color, text);
+        }
     }
 
     void request_gui_scale_change(float requested_scale)
@@ -966,9 +988,10 @@ namespace
                                  ImGui::GetColorU32(background_color),
                                  ui_scale_for_current_context(6.0f));
 
-        draw_list->AddText(ImVec2(item_min.x + label_padding,
-                                  item_min.y + (height - label_size.y) * 0.5f),
-                           IM_COL32(210, 220, 229, 255), "Limit: ");
+        add_playback_bar_text(draw_list,
+            ImVec2(item_min.x + label_padding,
+                   item_min.y + (height - label_size.y) * 0.5f),
+            IM_COL32(210, 220, 229, 255), "Limit: ");
 
         if (ImGui::IsItemActive() && active_handle >= 0)
         {
@@ -1215,9 +1238,10 @@ namespace
         {
 
             const ImVec2 text_size = ImGui::CalcTextSize(fallback);
-            draw->AddText(ImVec2(minimum.x + (size - text_size.x) * 0.5f,
-                                minimum.y + (size - text_size.y) * 0.5f),
-                        IM_COL32(235, 240, 247, 255), fallback);
+            const ImVec2 fallback_position(minimum.x + (size - text_size.x) * 0.5f,
+                                           minimum.y + (size - text_size.y) * 0.5f);
+            add_playback_bar_text(draw, fallback_position,
+                                  IM_COL32(235, 240, 247, 255), fallback);
         }
 
         return clicked;
@@ -4202,6 +4226,42 @@ static void draw_vr_ar_settings_popup(const ImVec2& button_max,
 static void draw_playback_bar_body(GLFWwindow* window, char* status, size_t status_size)
 {
 
+    const bool scale_vr_playback_ui = g_drawing_vr_panel;
+    const float playback_bottom_padding = scale_vr_playback_ui &&
+        g_vr_panel_page == VrPanelPage::Closed
+        ? kVrPlaybackBottomPadding : 0.0f;
+    auto push_vr_playback_ui_scale = [&]()
+    {
+
+        g_drawing_vr_playback_bar = true;
+        ImGui::SetWindowFontScale(kVrPlaybackUiScale);
+        const ImGuiStyle base_style = ImGui::GetStyle();
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+            ImVec2(base_style.FramePadding.x * kVrPlaybackUiScale,
+                   base_style.FramePadding.y * kVrPlaybackUiScale));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,
+            ImVec2(base_style.ItemSpacing.x * kVrPlaybackUiScale,
+                   base_style.ItemSpacing.y * kVrPlaybackUiScale));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemInnerSpacing,
+            ImVec2(base_style.ItemInnerSpacing.x * kVrPlaybackUiScale,
+                   base_style.ItemInnerSpacing.y * kVrPlaybackUiScale));
+        ImGui::PushStyleVar(ImGuiStyleVar_GrabMinSize,
+            base_style.GrabMinSize * kVrPlaybackUiScale);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding,
+            base_style.FrameRounding * kVrPlaybackUiScale);
+        ImGui::PushStyleVar(ImGuiStyleVar_GrabRounding,
+            base_style.GrabRounding * kVrPlaybackUiScale);
+    };
+    auto pop_vr_playback_ui_scale = [&]()
+    {
+
+        ImGui::PopStyleVar(6);
+        ImGui::SetWindowFontScale(1.0f);
+        g_drawing_vr_playback_bar = false;
+    };
+
+    if (scale_vr_playback_ui) push_vr_playback_ui_scale();
+
     static std::map<std::string, std::chrono::steady_clock::time_point> last_section_log;
     
     auto log_slow_section = [&](const char* name, std::chrono::steady_clock::time_point started)
@@ -4339,7 +4399,7 @@ static void draw_playback_bar_body(GLFWwindow* window, char* status, size_t stat
     else if (video_stats_width > 0.0f)
     {
 
-        const float scroll_speed = ui_scale_for_current_context(24.0f);
+        const float scroll_speed = 24.0f;
         const float ticker_gap = ui_scale_for_current_context(24.0f);
         const float ticker_spacing = video_stats_size.x + ticker_gap;
         const float scroll_offset = static_cast<float>(std::fmod(
@@ -4356,9 +4416,10 @@ static void draw_playback_bar_body(GLFWwindow* window, char* status, size_t stat
         draw_list->PushClipRect(stats_text_position,
             ImVec2(stats_screen_position.x + video_stats_width,
                    stats_text_position.y + video_stats_height), true);
-        draw_list->AddText(ImVec2(first_text_x, stats_text_position.y),
-            stats_text_color, video_stats_text);
-        draw_list->AddText(ImVec2(first_text_x + ticker_spacing, stats_text_position.y),
+        add_playback_bar_text(draw_list, ImVec2(first_text_x, stats_text_position.y),
+                              stats_text_color, video_stats_text);
+        add_playback_bar_text(draw_list,
+            ImVec2(first_text_x + ticker_spacing, stats_text_position.y),
             stats_text_color, video_stats_text);
         draw_list->PopClipRect();
         ImGui::Dummy(ImVec2(video_stats_width, video_stats_height));
@@ -4379,7 +4440,7 @@ static void draw_playback_bar_body(GLFWwindow* window, char* status, size_t stat
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.25f, 0.28f, 0.32f, 1.0f));
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0.0f, 0.0f));
         ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.5f, 0.5f));
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, ui_scale_for_current_context(6.0f));
 
         if (ImGui::Button("Exit", ImVec2(exit_button_width, power_size)))
         {
@@ -4456,7 +4517,8 @@ static void draw_playback_bar_body(GLFWwindow* window, char* status, size_t stat
     }
 
     ImDrawList* panel_draw = ImGui::GetWindowDrawList();
-    panel_draw->AddRectFilled(timeline_min, timeline_max, IM_COL32(20, 27, 36, 255), 7.0f);
+    panel_draw->AddRectFilled(timeline_min, timeline_max, IM_COL32(20, 27, 36, 255),
+                               ui_scale_for_current_context(7.0f));
     const float progress_width = timeline_width * std::clamp(timeline / 100.0f, 0.0f, 1.0f);
     
     if (progress_width > 0.0f)
@@ -4464,10 +4526,11 @@ static void draw_playback_bar_body(GLFWwindow* window, char* status, size_t stat
 
         panel_draw->AddRectFilled(timeline_min,
             ImVec2(timeline_min.x + progress_width, timeline_max.y),
-            IM_COL32(42, 132, 220, 255), 7.0f);
+            IM_COL32(42, 132, 220, 255), ui_scale_for_current_context(7.0f));
     }
 
-    panel_draw->AddRect(timeline_min, timeline_max, IM_COL32(67, 80, 98, 220), 7.0f);
+    panel_draw->AddRect(timeline_min, timeline_max, IM_COL32(67, 80, 98, 220),
+                         ui_scale_for_current_context(7.0f));
 
     const char* video_title = video_loaded && player_state.file_name[0]
         ? player_state.file_name
@@ -4482,8 +4545,10 @@ static void draw_playback_bar_body(GLFWwindow* window, char* status, size_t stat
         timeline_min.y + (timeline_height - ImGui::GetTextLineHeight()) * 0.5f);
     const ImVec2 time_size = ImGui::CalcTextSize(time_text);
     const ImVec2 time_position(timeline_max.x - time_size.x - 12.0f, title_position.y);
-    panel_draw->AddText(title_position, IM_COL32(255, 255, 255, 255), video_title);
-    panel_draw->AddText(time_position, IM_COL32(255, 255, 255, 255), time_text);
+    add_playback_bar_text(panel_draw, title_position,
+                          IM_COL32(255, 255, 255, 255), video_title);
+    add_playback_bar_text(panel_draw, time_position,
+                          IM_COL32(255, 255, 255, 255), time_text);
 
     ImGui::Spacing();
 
@@ -4571,8 +4636,8 @@ static void draw_playback_bar_body(GLFWwindow* window, char* status, size_t stat
 
         bar_draw->PushClipRect(ImVec2(label_left, bar_min.y),
                                ImVec2(bar_max.x - text_padding, bar_max.y), true);
-        bar_draw->AddText(ImVec2(label_left, text_y),
-                          IM_COL32(255, 255, 255, 255), label);
+        add_playback_bar_text(bar_draw, ImVec2(label_left, text_y),
+                              IM_COL32(255, 255, 255, 255), label);
         bar_draw->PopClipRect();
 
         device_x += device_bar_width + device_bar_gap;
@@ -4640,8 +4705,8 @@ static void draw_playback_bar_body(GLFWwindow* window, char* status, size_t stat
 
             button_draw->PushClipRect(ImVec2(label_left, bar_min.y),
                                       ImVec2(bar_max.x - text_padding, bar_max.y), true);
-            button_draw->AddText(ImVec2(label_left, text_y),
-                                 IM_COL32(255, 255, 255, 255), "Keon 2");
+            add_playback_bar_text(button_draw, ImVec2(label_left, text_y),
+                                  IM_COL32(255, 255, 255, 255), "Keon 2");
             button_draw->PopClipRect();
         }
 
@@ -4746,11 +4811,11 @@ static void draw_playback_bar_body(GLFWwindow* window, char* status, size_t stat
         depth_installer_get_snapshot().installed;
     const DepthInferenceSnapshot depth_state = depth_inference_get_snapshot();
     const float volume_group_width = ui_scale_for_current_context(22.0f + 7.0f + 112.0f + 8.0f + 38.0f);
-    const float ar_button_width = show_ar_button ? 44.0f : 0.0f;
-    const float ar_button_gap = show_ar_button ? 10.0f : 0.0f;
-    const float depth_button_width = show_depth_button ? 56.0f : 0.0f;
-    const float depth_button_gap = show_depth_button ? 8.0f : 0.0f;
-    const float depth_button_right_padding = show_depth_button ? 7.0f : 0.0f;
+    const float ar_button_width = show_ar_button ? ui_scale_for_current_context(44.0f) : 0.0f;
+    const float ar_button_gap = show_ar_button ? ui_scale_for_current_context(10.0f) : 0.0f;
+    const float depth_button_width = show_depth_button ? ui_scale_for_current_context(56.0f) : 0.0f;
+    const float depth_button_gap = show_depth_button ? ui_scale_for_current_context(8.0f) : 0.0f;
+    const float depth_button_right_padding = show_depth_button ? ui_scale_for_current_context(7.0f) : 0.0f;
     const float toggle_volume_gap = show_ar_button ? ar_button_gap :
         (show_depth_button ? depth_button_gap : 0.0f);
     const float toggle_group_width = ar_button_width + depth_button_width +
@@ -4863,7 +4928,9 @@ static void draw_playback_bar_body(GLFWwindow* window, char* status, size_t stat
             g_vr_panel_page == VrPanelPage::Closed)
         {
 
+            if (scale_vr_playback_ui) pop_vr_playback_ui_scale();
             draw_vr_ar_settings_popup(ar_button_max, playback_bar_top_y, status, status_size);
+            if (scale_vr_playback_ui) push_vr_playback_ui_scale();
         }
         controls_x += ar_button_width;
     }
@@ -5043,16 +5110,9 @@ static void draw_playback_bar_body(GLFWwindow* window, char* status, size_t stat
             manga_scene_renderer_set_depth_strength(depth_strength);
         }
         ImGui::EndDisabled();
-        ImGui::SameLine();
-        ImGui::BeginDisabled(!scene_enabled);
-        if (ImGui::Button("Flat image", ImVec2(ui_scale_for_current_context(108.0f),
-                                                ui_scale_for_current_context(24.0f))))
-        {
-
-            manga_scene_renderer_set_enabled(false);
-        }
-        ImGui::EndDisabled();
     }
+
+    if (scale_vr_playback_ui) pop_vr_playback_ui_scale();
 }
 
 bool ui_vr_ar_color_sampling_active(void)
@@ -6385,7 +6445,10 @@ void ui_vr_panel_draw(float width, float height)
         return;
     }
 
-    const float bar_height = manga_scene_renderer_has_scene() ? 184.0f : 142.0f;
+    const float playback_bottom_padding = g_vr_panel_page == VrPanelPage::Closed
+        ? kVrPlaybackBottomPadding : 0.0f;
+    const float bar_height = (manga_scene_renderer_has_scene() ? 184.0f : 142.0f) +
+        playback_bottom_padding;
     const float bar_width = std::min(width - 40.0f, 1500.0f);
     const float bar_x = (width - bar_width) * 0.5f;
     const float bar_y = height - bar_height - 30.0f;
