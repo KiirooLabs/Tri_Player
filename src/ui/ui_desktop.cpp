@@ -4295,27 +4295,120 @@ static void draw_playback_bar_body(GLFWwindow* window, char* status, size_t stat
         draw_video_settings_popup(video_settings_button_min);
     }
 
+    const float power_size = ui_scale_for_current_context(32.0f);
+    const float quit_text_width = ImGui::CalcTextSize("Quit").x;
+    const float exit_text_width = ImGui::CalcTextSize("Exit").x;
+    const float exit_button_padding = ui_scale_for_current_context(16.0f);
+    const float exit_button_width = exit_text_width + exit_button_padding;
+    const float exit_gap = ui_scale_for_current_context(10.0f);
+    const bool show_vr_exit = g_drawing_vr_panel;
+    const float right_controls_width = power_size + ui_scale_for_current_context(5.0f) +
+        quit_text_width + (show_vr_exit ? exit_button_width + exit_gap : 0.0f);
+    const float right_controls_start_x = ImGui::GetWindowContentRegionMax().x - right_controls_width;
+
     ImGui::SameLine(0.0f, ui_scale_for_current_context(14.0f));
-    
+
+    char video_stats_text[512] = {};
     if (video_loaded)
     {
 
-        ImGui::TextDisabled("%d x %d  |  %s  |  %.2f FPS",
+        std::snprintf(video_stats_text, sizeof(video_stats_text),
+            "%d x %d  |  %s  |  %.2f FPS    Funscript: %s",
             player_state.video_width, player_state.video_height,
             player_state.video_codec[0] ? player_state.video_codec : "Unknown codec",
-            player_state.fps);
-        ImGui::SameLine(0.0f, ui_scale_for_current_context(10.0f));
-        ImGui::TextDisabled("Funscript: %s", script_playback_status());
+            player_state.fps, script_playback_status());
     }
     else
     {
 
-        ImGui::TextDisabled("Resolution: --  |  Codec: --  |  FPS: --");
+        std::snprintf(video_stats_text, sizeof(video_stats_text),
+            "Resolution: --  |  Codec: --  |  FPS: --");
     }
 
-    const float power_size = ui_scale_for_current_context(32.0f);
-    ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - power_size - ui_scale_for_current_context(5.0f) -
-                ImGui::CalcTextSize("Quit").x);
+    const ImVec2 video_stats_size = ImGui::CalcTextSize(video_stats_text);
+    const float video_stats_start_x = ImGui::GetCursorPosX();
+    const float video_stats_width = std::max(0.0f,
+        right_controls_start_x - video_stats_start_x - ui_scale_for_current_context(10.0f));
+    const float video_stats_height = ImGui::GetTextLineHeight();
+
+    if (video_stats_size.x <= video_stats_width)
+    {
+
+        ImGui::TextDisabled("%s", video_stats_text);
+    }
+    else if (video_stats_width > 0.0f)
+    {
+
+        const float scroll_speed = ui_scale_for_current_context(24.0f);
+        const float ticker_gap = ui_scale_for_current_context(24.0f);
+        const float ticker_spacing = video_stats_size.x + ticker_gap;
+        const float scroll_offset = static_cast<float>(std::fmod(
+            ImGui::GetTime() * static_cast<double>(scroll_speed),
+            static_cast<double>(ticker_spacing)));
+
+        const ImVec2 stats_screen_position = ImGui::GetCursorScreenPos();
+        const float stats_text_offset_y = ImGui::GetStyle().FramePadding.y;
+        const ImVec2 stats_text_position(stats_screen_position.x,
+            stats_screen_position.y + stats_text_offset_y);
+        const float first_text_x = stats_text_position.x - ticker_spacing + scroll_offset;
+        const ImU32 stats_text_color = ImGui::GetColorU32(ImGuiCol_TextDisabled);
+        ImDrawList* draw_list = ImGui::GetWindowDrawList();
+        draw_list->PushClipRect(stats_text_position,
+            ImVec2(stats_screen_position.x + video_stats_width,
+                   stats_text_position.y + video_stats_height), true);
+        draw_list->AddText(ImVec2(first_text_x, stats_text_position.y),
+            stats_text_color, video_stats_text);
+        draw_list->AddText(ImVec2(first_text_x + ticker_spacing, stats_text_position.y),
+            stats_text_color, video_stats_text);
+        draw_list->PopClipRect();
+        ImGui::Dummy(ImVec2(video_stats_width, video_stats_height));
+    }
+    else
+    {
+
+        ImGui::Dummy(ImVec2(0.0f, video_stats_height));
+    }
+
+    ImGui::SameLine(right_controls_start_x);
+
+    if (show_vr_exit)
+    {
+
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.30f, 0.32f, 0.35f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.38f, 0.40f, 0.43f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.25f, 0.28f, 0.32f, 1.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0.0f, 0.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.5f, 0.5f));
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f);
+
+        if (ImGui::Button("Exit", ImVec2(exit_button_width, power_size)))
+        {
+
+            if (vr_session_is_initialized())
+            {
+
+                vr_session_shutdown();
+            }
+            g_webxr_suspended = false;
+            if (browser_view_is_panel_visible())
+            {
+
+                browser_view_set_capture_visible(true);
+            }
+            media_player_set_vr_preview_enabled(false);
+            video_format_set_vr_mode(false);
+            if (status && status_size > 0)
+            {
+
+                std::snprintf(status, status_size, "VR Mode off. OpenXR headset output stopped.");
+            }
+        }
+
+        ImGui::PopStyleVar(3);
+        ImGui::PopStyleColor(3);
+        ImGui::SameLine(0.0f, exit_gap);
+    }
+
     if (draw_icon_button("##QuitIcon", g_icons.power, "P", power_size))
     {
 
