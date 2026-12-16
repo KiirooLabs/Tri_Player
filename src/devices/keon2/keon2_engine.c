@@ -46,6 +46,8 @@ static long       g_next;
 static int        g_posd;
 
 static volatile LONG g_last_pos = -1;
+static volatile LONG g_last_wire_pos = -1;
+static volatile LONG g_position_range = (100 << 8);
 static volatile LONG g_enabled = 1;
 
 static volatile LONG g_with_resp = 0;
@@ -130,16 +132,112 @@ void keon2_set_with_response(int y) { InterlockedExchange(&g_with_resp, y ? 1 : 
 static LONGLONG g_fail_log_qpc;
 static long     g_fail_suppressed;
 
-static int tx(int pos, int spd, int allow_disabled)
+static void position_range_values(int *minimum, int *maximum)
+{
+
+    const LONG packed = InterlockedCompareExchange(&g_position_range, 0, 0);
+    int min_value = packed & 0xFF;
+    int max_value = (packed >> 8) & 0xFF;
+
+    if (min_value < 0 || min_value > 98 || max_value <= min_value || max_value > 100)
+    {
+
+        min_value = 0;
+        max_value = 100;
+    }
+
+    if (minimum) *minimum = min_value;
+    if (maximum) *maximum = max_value;
+}
+
+static int map_position_in_range(int position, int minimum, int maximum)
+{
+
+    if (position < 0) position = 0;
+    if (position > 100) position = 100;
+
+    const int mapped = minimum + (position * (maximum - minimum) + 50) / 100;
+    return mapped > 99 ? 99 : mapped;
+}
+
+static int map_position(int position)
+{
+
+    int minimum = 0;
+    int maximum = 100;
+    position_range_values(&minimum, &maximum);
+
+    return map_position_in_range(position, minimum, maximum);
+}
+
+static int unmap_position(int position)
+{
+
+    int minimum = 0;
+    int maximum = 100;
+    position_range_values(&minimum, &maximum);
+    if (maximum > 99) maximum = 99;
+    const int range = maximum - minimum;
+
+    if (range <= 0) return 0;
+
+    if (position < minimum) position = minimum;
+    if (position > maximum) position = maximum;
+
+    return ((position - minimum) * 100 + range / 2) / range;
+}
+
+void keon2_set_position_range(int minimum, int maximum)
+{
+
+    if (minimum < 0) minimum = 0;
+    if (minimum > 98) minimum = 98;
+    if (maximum < 1) maximum = 1;
+    if (maximum > 100) maximum = 100;
+    if (minimum >= maximum) maximum = minimum + 1;
+
+    InterlockedExchange(&g_position_range, (LONG)((maximum << 8) | minimum));
+
+    const LONG last_wire_position = InterlockedCompareExchange(&g_last_wire_pos, 0, 0);
+    if (last_wire_position >= 0)
+    {
+
+        InterlockedExchange(&g_last_pos, (LONG)unmap_position((int)last_wire_position));
+    }
+}
+
+void keon2_get_position_range(int *minimum, int *maximum)
+{
+
+    position_range_values(minimum, maximum);
+}
+
+int keon2_position_distance(int position_a, int position_b)
+{
+
+    int minimum = 0;
+    int maximum = 100;
+    position_range_values(&minimum, &maximum);
+
+    return abs(map_position_in_range(position_a, minimum, maximum) -
+               map_position_in_range(position_b, minimum, maximum));
+}
+
+static int tx(int pos, int spd, int allow_disabled, int apply_range)
 {
 
     if (!allow_disabled && !InterlockedCompareExchange(&g_enabled, 0, 0)) return 0;
 
     char err[200];
 
-    if (pos < 0) pos = 0;
+    int source_position = pos;
+    if (source_position < 0) source_position = 0;
+    if (source_position > 100) source_position = 100;
 
-    int wire = pos > 99 ? 99 : pos;
+    const int output_position = apply_range
+        ? map_position(source_position)
+        : source_position;
+    int wire = output_position > 99 ? 99 : output_position;
 
     if (spd < 1) spd = 1;
     if (spd > 99) spd = 99;
@@ -182,7 +280,10 @@ static int tx(int pos, int spd, int allow_disabled)
     g_fail_suppressed = 0;
 
     app_log("keon2", "TX 03 01 %02X %02X  (%ldus)", spd, wire, (long)us);
-    InterlockedExchange(&g_last_pos, (LONG)pos);
+    InterlockedExchange(&g_last_pos, (LONG)(apply_range
+        ? source_position
+        : unmap_position(wire)));
+    InterlockedExchange(&g_last_wire_pos, (LONG)wire);
 
     return 1;
 }
@@ -195,6 +296,7 @@ static volatile LONG g_battery_valid = 0;
 static DWORD g_last_battery_poll = 0;
 
 static int last_pos_value(void) { return (int)InterlockedCompareExchange(&g_last_pos, 0, 0); }
+static int last_wire_pos_value(void) { return (int)InterlockedCompareExchange(&g_last_wire_pos, 0, 0); }
 
 static LONG request_halt(void)
 {
@@ -246,7 +348,7 @@ int keon2_is_enabled(void)
 static void do_halt(void) 
 {
 
-    uint8_t b[32]; size_t got = 0; char err[120]; int last_pos = last_pos_value(); int unit = last_pos < 0 ? 0 : last_pos, ok = 0, raw_mm = -1;
+    uint8_t b[32]; size_t got = 0; char err[120]; int last_pos = last_wire_pos_value(); int unit = last_pos < 0 ? 0 : last_pos, ok = 0, raw_mm = -1;
     
     if (ble_read(SVC, STAT_CHR, b, sizeof b, &got, err, sizeof err) == 0 && got >= 12) 
     {
@@ -263,7 +365,7 @@ static void do_halt(void)
     if (ok) app_log("keon2", "HALT: status read %d mm -> hold at %d (last commanded %d)", raw_mm, unit, last_pos);
     else    app_log("keon2", "HALT: status read failed (%s) -> hold at last commanded %d", err, last_pos);
 
-    tx(unit, 24, 1);
+    tx(unit, 24, 1, 0);
 }
 
 void keon2_move(int pos, int spd) 
@@ -403,7 +505,7 @@ static void script_tick(void)
                 if (dt > 3000) dt = 3000;
 
                 int last_pos = last_pos_value();
-                int dist = last_pos < 0 ? 50 : abs(g_act[0].pos - last_pos);
+                int dist = last_pos < 0 ? 50 : keon2_position_distance(g_act[0].pos, last_pos);
 
                 pos = g_act[0].pos; spd = keon2_speed_byte(dist, (uint32_t)dt); do_send = 1;
             }
@@ -416,7 +518,7 @@ static void script_tick(void)
 
             long k = g_next;
             double a0 = (double)g_act[k].at, a1 = (double)g_act[k + 1].at, D = a1 - a0;
-            int p0 = g_act[k].pos, p1 = g_act[k + 1].pos, dist = abs(p1 - p0);
+            int p0 = g_act[k].pos, p1 = g_act[k + 1].pos, dist = keon2_position_distance(p1, p0);
 
             if (a1 <= t) { g_next++; continue; }
 
@@ -456,7 +558,7 @@ static void script_tick(void)
                 double remaining = a1 - (t + L);
                 if (remaining < 1) remaining = 1;
 
-                b = keon2_speed_byte(abs(p1 - last_pos), (uint32_t)remaining);
+                b = keon2_speed_byte(keon2_position_distance(p1, last_pos), (uint32_t)remaining);
             }
 
             pos = p1; spd = b; do_send = 1; g_next++;
@@ -464,7 +566,7 @@ static void script_tick(void)
     }
 
     LeaveCriticalSection(&g_cs);
-    if (do_send) tx(pos, spd, 0);
+    if (do_send) tx(pos, spd, 0, 1);
 }
 
 static void hex_of(const uint8_t *d, size_t n, char *o, size_t on) 
@@ -523,7 +625,7 @@ static void run_calib(void)
 
         int dist = dists[d], sp = speeds[s], mm; double fine; char hx[128];
         snprintf(g_calib_msg, sizeof g_calib_msg, "calib d=%d b=%02X: homing", dist, sp);
-        tx(0, 0x40, 0);
+        tx(0, 0x40, 0, 0);
 
         for (int i = 0; i < 60 && g_run && keon2_is_enabled(); i++)
         {
@@ -535,7 +637,7 @@ static void run_calib(void)
         if (!sleep_run(400)) break;
         
         snprintf(g_calib_msg, sizeof g_calib_msg, "calib d=%d b=%02X: stroke", dist, sp);
-        LONGLONG t0 = qpc(); tx(dist, sp, 0);
+        LONGLONG t0 = qpc(); tx(dist, sp, 0, 0);
         int ns = 0; double last_change = 0, last_fine = -999;
         
         for (;;) 
@@ -567,7 +669,7 @@ static void run_calib(void)
         fflush(g);
     }
 
-    tx(0, 0x40, 0);
+    tx(0, 0x40, 0, 0);
     
     fclose(f); fclose(g);
     snprintf(g_calib_msg, sizeof g_calib_msg, keon2_is_enabled()
@@ -600,6 +702,7 @@ static DWORD WINAPI worker(LPVOID arg)
 
             ble_disconnect();
             InterlockedExchange(&g_battery_valid, 0);
+            InterlockedExchange(&g_last_wire_pos, -1);
             
             if (g_disconnect_done_evt) SetEvent(g_disconnect_done_evt);
             
@@ -623,7 +726,7 @@ static DWORD WINAPI worker(LPVOID arg)
         v = g_mb_valid; pos = g_mb_pos; spd = g_mb_spd; g_mb_valid = 0;
         
         LeaveCriticalSection(&g_cs);
-        if (v) tx(pos, spd, 0);
+        if (v) tx(pos, spd, 0, 1);
         const LONG halt_requested = InterlockedCompareExchange(&g_halt_req, 0, 0);
         const LONG halt_completed = InterlockedCompareExchange(&g_halt_done, 0, 0);
         

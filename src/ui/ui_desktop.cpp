@@ -856,6 +856,159 @@ namespace
         return g_icons.battery_empty;
     }
 
+    void save_keon2_position_range(int minimum, int maximum)
+    {
+
+        std::ofstream file(app_paths::user_data_file("keon2_position_range.ini"),
+                           std::ios::trunc);
+        if (file)
+        {
+
+            file << minimum << ' ' << maximum << '\n';
+        }
+    }
+
+    bool draw_keon2_position_range_slider(int* minimum, int* maximum,
+                                           float width, bool* released)
+    {
+
+        const float height = ui_scale_for_current_context(30.0f);
+        ImGui::InvisibleButton("##Keon2PositionRange", ImVec2(width, height));
+
+        const ImVec2 item_min = ImGui::GetItemRectMin();
+        const ImVec2 item_max = ImGui::GetItemRectMax();
+        const ImVec2 label_size = ImGui::CalcTextSize("Limit: ");
+        const float label_padding = ui_scale_for_current_context(6.0f);
+        const float track_gap = ui_scale_for_current_context(8.0f);
+        const float handle_radius = ui_scale_for_current_context(6.0f);
+        const float track_left = item_min.x + label_padding + label_size.x + track_gap;
+        const float track_right = item_max.x - handle_radius - ui_scale_for_current_context(5.0f);
+        const float track_y = item_min.y + height * 0.5f;
+        const float initial_minimum_x = track_left + (track_right - track_left) *
+            (static_cast<float>(*minimum) / 100.0f);
+        const float initial_maximum_x = track_left + (track_right - track_left) *
+            (static_cast<float>(*maximum) / 100.0f);
+
+        static int active_handle = -1;
+        static bool changed_during_interaction = false;
+        bool changed = false;
+
+        if (ImGui::IsItemActivated())
+        {
+
+            const float mouse_x = ImGui::GetIO().MousePos.x;
+            active_handle = std::fabs(mouse_x - initial_minimum_x) <=
+                std::fabs(mouse_x - initial_maximum_x) ? 0 : 1;
+        }
+
+        if (ImGui::IsItemActive() && active_handle >= 0 &&
+            ImGui::IsMouseDown(ImGuiMouseButton_Left))
+        {
+
+            const float track_width = std::max(1.0f, track_right - track_left);
+            const float fraction = std::clamp(
+                (ImGui::GetIO().MousePos.x - track_left) / track_width, 0.0f, 1.0f);
+            const int next_value = static_cast<int>(std::lround(fraction * 100.0f));
+
+            if (active_handle == 0)
+            {
+
+                const int next_minimum = std::clamp(next_value, 0, std::min(98, *maximum - 1));
+                if (next_minimum != *minimum)
+                {
+
+                    *minimum = next_minimum;
+                    changed = true;
+                }
+            }
+            else
+            {
+
+                const int next_maximum = std::clamp(next_value, *minimum + 1, 100);
+                if (next_maximum != *maximum)
+                {
+
+                    *maximum = next_maximum;
+                    changed = true;
+                }
+            }
+        }
+
+        if (changed)
+        {
+
+            changed_during_interaction = true;
+        }
+
+        if (ImGui::IsItemDeactivated())
+        {
+
+            if (released) *released = changed_during_interaction;
+            changed_during_interaction = false;
+            active_handle = -1;
+        }
+        else if (released)
+        {
+
+            *released = false;
+        }
+
+        const float minimum_x = track_left + (track_right - track_left) *
+            (static_cast<float>(*minimum) / 100.0f);
+        const float maximum_x = track_left + (track_right - track_left) *
+            (static_cast<float>(*maximum) / 100.0f);
+        ImDrawList* draw_list = ImGui::GetWindowDrawList();
+        const ImGuiCol background_index = ImGui::IsItemActive() ? ImGuiCol_FrameBgActive
+            : ImGui::IsItemHovered() ? ImGuiCol_FrameBgHovered : ImGuiCol_FrameBg;
+        ImVec4 background_color = ImGui::GetStyle().Colors[background_index];
+        background_color.w *= 0.78f;
+        draw_list->AddRectFilled(item_min, item_max,
+                                 ImGui::GetColorU32(background_color),
+                                 ui_scale_for_current_context(6.0f));
+
+        draw_list->AddText(ImVec2(item_min.x + label_padding,
+                                  item_min.y + (height - label_size.y) * 0.5f),
+                           IM_COL32(210, 220, 229, 255), "Limit: ");
+
+        if (ImGui::IsItemActive() && active_handle >= 0)
+        {
+
+            char range_text[32] = {};
+            std::snprintf(range_text, sizeof(range_text), "%d%% - %d%%", *minimum, *maximum);
+            const float range_font_size = ui_scale_for_current_context(9.0f);
+            const ImVec2 range_text_size = ImGui::GetFont()->CalcTextSizeA(
+                range_font_size, std::numeric_limits<float>::max(), 0.0f, range_text);
+            draw_list->AddText(ImGui::GetFont(), range_font_size,
+                ImVec2((track_left + track_right - range_text_size.x) * 0.5f,
+                       item_min.y + ui_scale_for_current_context(1.0f)),
+                IM_COL32(228, 235, 241, 255), range_text);
+        }
+
+        const float track_half_height = ui_scale_for_current_context(3.0f);
+        draw_list->AddRectFilled(ImVec2(track_left, track_y - track_half_height),
+                                 ImVec2(track_right, track_y + track_half_height),
+                                 IM_COL32(43, 53, 64, 255), track_half_height);
+        draw_list->AddRectFilled(ImVec2(minimum_x, track_y - track_half_height),
+                                 ImVec2(maximum_x, track_y + track_half_height),
+                                 IM_COL32(73, 119, 148, 255), track_half_height);
+        draw_list->AddCircleFilled(ImVec2(minimum_x, track_y), handle_radius,
+                                   IM_COL32(190, 211, 225, 255));
+        draw_list->AddCircleFilled(ImVec2(maximum_x, track_y), handle_radius,
+                                   IM_COL32(190, 211, 225, 255));
+        draw_list->AddCircle(ImVec2(minimum_x, track_y), handle_radius,
+                             IM_COL32(28, 39, 49, 255), 0, ui_scale_for_current_context(1.5f));
+        draw_list->AddCircle(ImVec2(maximum_x, track_y), handle_radius,
+                             IM_COL32(28, 39, 49, 255), 0, ui_scale_for_current_context(1.5f));
+
+        if (ImGui::IsItemHovered())
+        {
+
+            ImGui::SetTooltip("Drag either handle to set the travel limits.");
+        }
+
+        return changed;
+    }
+
     bool g_icons_loaded = false;
     bool g_wic_ready = false;
 
@@ -4250,6 +4403,15 @@ static void draw_playback_bar_body(GLFWwindow* window, char* status, size_t stat
     PowerBlowStatus powerblow_state = {};
     PowerShotStatus powershot_state = {};
     Keon2Stats keon2_state = {};
+    static int keon2_position_minimum = 0;
+    static int keon2_position_maximum = 100;
+    static bool keon2_position_range_loaded = false;
+    if (!keon2_position_range_loaded)
+    {
+
+        keon2_get_position_range(&keon2_position_minimum, &keon2_position_maximum);
+        keon2_position_range_loaded = true;
+    }
     section_start = std::chrono::steady_clock::now();
     powerblow_get_status(&powerblow_state);
     log_slow_section("powerblow_get_status", section_start);
@@ -4503,6 +4665,15 @@ static void draw_playback_bar_body(GLFWwindow* window, char* status, size_t stat
         toggle_volume_gap;
     const float controls_left = ImGui::GetWindowContentRegionMax().x - volume_group_width -
         toggle_group_width - depth_button_right_padding;
+    const float position_limit_region_left = control_group_left + control_group_width +
+        ui_scale_for_current_context(15.0f);
+    const float position_limit_region_right = controls_left - ui_scale_for_current_context(12.0f);
+    const float position_limit_width = ui_scale_for_current_context(200.0f);
+    const float position_limit_region_width = std::max(0.0f,
+        position_limit_region_right - position_limit_region_left);
+    const float position_limit_left = position_limit_region_left;
+    const bool show_position_limit = keon2_state.connected &&
+        position_limit_region_width >= position_limit_width;
     float controls_x = controls_left;
     const float playback_bar_top_y = ImGui::GetWindowPos().y;
     if (show_ar_button)
@@ -4689,6 +4860,27 @@ static void draw_playback_bar_body(GLFWwindow* window, char* status, size_t stat
     {
 
         controls_x += toggle_volume_gap;
+    }
+
+    if (show_position_limit)
+    {
+
+        ImGui::SetCursorPos(ImVec2(position_limit_left, row_y));
+        bool position_limit_released = false;
+        const bool position_limit_changed = draw_keon2_position_range_slider(
+            &keon2_position_minimum, &keon2_position_maximum,
+            position_limit_width, &position_limit_released);
+
+        if (position_limit_changed)
+        {
+
+            keon2_set_position_range(keon2_position_minimum, keon2_position_maximum);
+        }
+        if (position_limit_released)
+        {
+
+            save_keon2_position_range(keon2_position_minimum, keon2_position_maximum);
+        }
     }
 
     ImGui::SetCursorPos(ImVec2(controls_x, row_y));

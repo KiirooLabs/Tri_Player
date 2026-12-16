@@ -27,6 +27,14 @@
  *   to the device range; the pending manual command is latest-wins rather than an
  *   unbounded queue, so stale UI slider values do not build up behind BLE latency.
  *
+ * keon2_set_position_range(minimum, maximum)
+ *   Map incoming 0-100 positions into the selected physical Keon travel range.
+ *   Hold and calibration commands bypass the range so they can reach true endpoints.
+ *
+ * keon2_position_distance(position_a, position_b)
+ *   Return the physical travel distance after applying the current position range.
+ *   Use it when calculating command speed from source-domain positions.
+ *
  * keon2_hold()
  *   Hold at the last measured/successfully sent position. It is safe to request
  *   from a worker thread and is used when another input source relinquishes control.
@@ -40,7 +48,7 @@
  * keon2_script_suspend() / keon2_get_last_position()
  *   Suspend the internal funscript scheduler so it cannot continue extrapolating an
  *   old media clock while another source controls the device, and query the last
- *   position successfully sent (or -1 when it is not yet known).
+ *   source-domain position successfully sent (or -1 when it is not yet known).
  *
  * keon2_set_with_response(yes)
  *   Selects the write mode preference. The default prefers write-without-response
@@ -111,6 +119,9 @@ void keon2_disconnect(void);
 
 
 void keon2_move(int pos, int speed_byte);
+void keon2_set_position_range(int minimum, int maximum);
+void keon2_get_position_range(int *minimum, int *maximum);
+int  keon2_position_distance(int position_a, int position_b);
 void keon2_hold(void);
 void keon2_set_enabled(int enabled);
 int  keon2_is_enabled(void);

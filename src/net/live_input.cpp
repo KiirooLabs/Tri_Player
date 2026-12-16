@@ -240,7 +240,7 @@ namespace
         const int timing_trim_ms = g_latency_trim_ms.load();
         const int effective_duration_ms = std::clamp(original_duration - timing_trim_ms, 1, 60000);
         const int start_position = std::clamp(segment_start_position, 0, 100);
-        const int distance = std::abs(target - start_position);
+        const int distance = keon2_position_distance(target, start_position);
         const int speed = static_cast<int>(keon2_speed_byte(distance,
                                                             static_cast<std::uint32_t>(effective_duration_ms)));
 

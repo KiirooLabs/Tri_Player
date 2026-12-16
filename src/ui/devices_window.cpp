@@ -126,6 +126,20 @@ namespace
         return app_paths::user_data_file("devices.ini");
     }
 
+    void load_keon2_position_range_settings(void)
+    {
+
+        std::ifstream file(app_paths::user_data_file("keon2_position_range.ini"));
+        int minimum = 0;
+        int maximum = 100;
+
+        if (file >> minimum >> maximum && minimum >= 0 && minimum <= 98 && minimum < maximum && maximum <= 100)
+        {
+
+            keon2_set_position_range(minimum, maximum);
+        }
+    }
+
     void load_remembered_devices(void)
     {
         std::ifstream file(device_settings_path());
@@ -875,6 +889,7 @@ void devices_window_init(void)
 
     if (g_initialized) return;
 
+    load_keon2_position_range_settings();
     load_remembered_devices();
 
     g_operation_shutdown = false;
