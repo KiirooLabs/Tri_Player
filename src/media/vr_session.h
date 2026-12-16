@@ -32,7 +32,8 @@
  * -----------------------
  * VrControllerInputState stores an aim pose, trigger state/value, and horizontal
  * and vertical thumbstick values for one controller. VrSessionInputState contains left/right
- * snapshots and their toggle button states. Pose positions/quaternions are in the
+ * snapshots and their toggle button states. Thumbstick-click edges are exposed through
+ * vr_session_consume_zoom_reset() as one-shot events. Pose positions/quaternions are in
  * OpenXR LOCAL space; quaternion order is x/y/z/w.
  *
  * vr_session_get_input_state(state) copies the latest sampled action state.
@@ -115,6 +116,7 @@ struct VrSessionInputState
 void vr_session_get_input_state(VrSessionInputState* state);
 bool vr_session_consume_panel_toggle(void);
 bool vr_session_consume_pause(void);
+bool vr_session_consume_zoom_reset(void);
 bool vr_session_get_head_pose(float position[3], float orientation_xyzw[4]);
 bool vr_session_get_panel_pose(float position[3], float orientation_xyzw[4]);
 float vr_session_get_panel_scale(void);

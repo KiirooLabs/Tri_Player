@@ -208,6 +208,7 @@ namespace
     XrAction g_select_action = XR_NULL_HANDLE;
     XrAction g_thumbstick_x_action = XR_NULL_HANDLE;
     XrAction g_thumbstick_y_action = XR_NULL_HANDLE;
+    XrAction g_thumbstick_click_action = XR_NULL_HANDLE;
     XrAction g_toggle_left_action = XR_NULL_HANDLE;
     XrAction g_toggle_right_action = XR_NULL_HANDLE;
     XrAction g_pause_action = XR_NULL_HANDLE;
@@ -224,8 +225,10 @@ namespace
     bool g_previous_toggle_right = false;
     bool g_previous_pause = false;
     std::array<bool, 2> g_previous_trigger_down = {false, false};
+    std::array<bool, 2> g_previous_thumbstick_click = {false, false};
     bool g_panel_toggle_pending = false;
     bool g_pause_pending = false;
+    bool g_zoom_reset_pending = false;
 
     std::chrono::steady_clock::time_point g_last_input_log = {};
 
@@ -631,6 +634,7 @@ namespace
         g_select_action = XR_NULL_HANDLE;
         g_thumbstick_x_action = XR_NULL_HANDLE;
         g_thumbstick_y_action = XR_NULL_HANDLE;
+        g_thumbstick_click_action = XR_NULL_HANDLE;
         g_toggle_left_action = XR_NULL_HANDLE;
         g_toggle_right_action = XR_NULL_HANDLE;
         g_pause_action = XR_NULL_HANDLE;
@@ -638,6 +642,8 @@ namespace
         g_last_interaction_profiles = {XR_NULL_PATH, XR_NULL_PATH};
         g_controller_input = {};
         g_previous_trigger_down = {false, false};
+        g_previous_thumbstick_click = {false, false};
+        g_zoom_reset_pending = false;
         g_controller_actions_ready = false;
         g_frame_profile_enabled = false;
         g_generic_controller_enabled = false;
@@ -788,6 +794,8 @@ namespace
             add_binding(frame, g_thumbstick_x_action, "/user/hand/right/input/thumbstick/x");
             add_binding(frame, g_thumbstick_y_action, "/user/hand/left/input/thumbstick/y");
             add_binding(frame, g_thumbstick_y_action, "/user/hand/right/input/thumbstick/y");
+            add_binding(frame, g_thumbstick_click_action, "/user/hand/left/input/thumbstick/click");
+            add_binding(frame, g_thumbstick_click_action, "/user/hand/right/input/thumbstick/click");
             add_binding(frame, g_toggle_left_action, "/user/hand/left/input/dpad_right/click");
             add_binding(frame, g_toggle_right_action, "/user/hand/right/input/b/click");
             add_binding(frame, g_pause_action, "/user/hand/left/input/dpad_down/click");
@@ -806,6 +814,8 @@ namespace
         add_binding(oculus, g_thumbstick_x_action, "/user/hand/right/input/thumbstick/x");
         add_binding(oculus, g_thumbstick_y_action, "/user/hand/left/input/thumbstick/y");
         add_binding(oculus, g_thumbstick_y_action, "/user/hand/right/input/thumbstick/y");
+        add_binding(oculus, g_thumbstick_click_action, "/user/hand/left/input/thumbstick/click");
+        add_binding(oculus, g_thumbstick_click_action, "/user/hand/right/input/thumbstick/click");
         add_binding(oculus, g_toggle_left_action, "/user/hand/left/input/y/click");
         add_binding(oculus, g_toggle_right_action, "/user/hand/right/input/b/click");
         add_binding(oculus, g_pause_action, "/user/hand/left/input/x/click");
@@ -824,6 +834,8 @@ namespace
             add_binding(generic, g_thumbstick_x_action, "/user/hand/right/input/thumbstick/x");
             add_binding(generic, g_thumbstick_y_action, "/user/hand/left/input/thumbstick/y");
             add_binding(generic, g_thumbstick_y_action, "/user/hand/right/input/thumbstick/y");
+            add_binding(generic, g_thumbstick_click_action, "/user/hand/left/input/thumbstick/click");
+            add_binding(generic, g_thumbstick_click_action, "/user/hand/right/input/thumbstick/click");
             add_binding(generic, g_toggle_left_action, "/user/hand/left/input/secondary/click");
             add_binding(generic, g_toggle_right_action, "/user/hand/right/input/secondary/click");
             suggest_bindings("/interaction_profiles/khr/generic_controller", generic, "Khronos Generic Controller");
@@ -869,6 +881,8 @@ namespace
                         hand_paths, 2, &g_thumbstick_x_action) ||
             !create_action("thumbstick_y", "Thumbstick Vertical", XR_ACTION_TYPE_FLOAT_INPUT,
                         hand_paths, 2, &g_thumbstick_y_action) ||
+            !create_action("thumbstick_click", "Reset VR Media Zoom", XR_ACTION_TYPE_BOOLEAN_INPUT,
+                        hand_paths, 2, &g_thumbstick_click_action) ||
             !create_action("toggle_left", "Toggle VR Panel Left", XR_ACTION_TYPE_BOOLEAN_INPUT,
                         hand_paths, 2, &g_toggle_left_action) ||
             !create_action("toggle_right", "Toggle VR Panel Right", XR_ACTION_TYPE_BOOLEAN_INPUT,
@@ -907,7 +921,7 @@ namespace
         }
 
         g_controller_actions_ready = true;
-        app_log("openxr", "Controller actions ready: aim pose, trigger click, thumbstick X/Y, left d-pad-right/right B panel toggles, left d-pad-down/right A playback toggle");
+        app_log("openxr", "Controller actions ready: aim pose, trigger click, thumbstick X/Y/click, left d-pad-right/right B panel toggles, left d-pad-down/right A playback toggle");
         return true;
     }
 
@@ -1001,6 +1015,8 @@ namespace
 
             g_controller_input = {};
             g_previous_trigger_down = {false, false};
+            g_previous_thumbstick_click = {false, false};
+            g_zoom_reset_pending = false;
             g_previous_toggle_left = false;
             g_previous_toggle_right = false;
             g_previous_pause = false;
@@ -1071,8 +1087,19 @@ namespace
             bool stick_y_active = false;
             get_float_action_state(g_thumbstick_y_action, g_hand_paths[hand],
                                 &stick_y_active, &input.thumbstick_y);
+            bool thumbstick_click_active = false;
+            bool thumbstick_click_down = false;
+            get_boolean_action_state(g_thumbstick_click_action, g_hand_paths[hand],
+                                    &thumbstick_click_active, &thumbstick_click_down);
+            if (thumbstick_click_down && !g_previous_thumbstick_click[hand])
+            {
+
+                g_zoom_reset_pending = true;
+            }
+            g_previous_thumbstick_click[hand] = thumbstick_click_down;
             (void)stick_x_active;
             (void)stick_y_active;
+            (void)thumbstick_click_active;
 
             XrActionStateGetInfo pose_get_info{XR_TYPE_ACTION_STATE_GET_INFO};
             pose_get_info.action = g_aim_action;
@@ -1720,13 +1747,6 @@ namespace
                 g_image_world_orientation_locked = true;
             }
         }
-        else if (!image_source)
-        {
-
-            g_image_world_orientation_locked = false;
-            g_image_world_position_locked = false;
-        }
-
         const float* flat_world_orientation = image_source
             ? g_image_world_orientation
             : g_flat_perspective_world_orientation;
@@ -1960,6 +1980,15 @@ bool vr_session_consume_pause(void)
 
     const bool pending = g_pause_pending;
     g_pause_pending = false;
+
+    return pending;
+}
+
+bool vr_session_consume_zoom_reset(void)
+{
+
+    const bool pending = g_zoom_reset_pending;
+    g_zoom_reset_pending = false;
 
     return pending;
 }
@@ -2744,6 +2773,13 @@ bool vr_session_consume_panel_toggle(void)
 
 bool vr_session_consume_pause(void)
 {
+
+    return false;
+}
+
+bool vr_session_consume_zoom_reset(void)
+{
+
     return false;
 }
 

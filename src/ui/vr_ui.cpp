@@ -1402,6 +1402,14 @@ void vr_ui_render(void)
             g_browser_panel_pose_saved = false;
             g_keyboard_pose_initialized = false;
             g_previous_keyboard_active = false;
+            g_flat_perspective_world_orientation_valid = false;
+            g_flat_perspective_video_was_loaded = false;
+            g_flat_perspective_image_was_loaded = false;
+            g_flat_perspective_last_file_name[0] = '\0';
+            g_flat_perspective_last_image_path.clear();
+            g_flat_image_zoom_scale = 1.0f;
+            vr_session_set_flat_perspective_world_orientation(nullptr, false);
+            vr_session_reset_image_anchor();
         }
 
         g_session_was_running = false;
@@ -1569,6 +1577,13 @@ void vr_ui_render(void)
 
     const VideoFormat current_video_format = video_format_get();
     const MediaPlayerState& current_player_state = media_player_get_state();
+    if (vr_session_consume_zoom_reset())
+    {
+
+        g_video_view_fov = 90.0f;
+        g_flat_image_zoom_scale = 1.0f;
+        app_log("vr_ui", "VR media zoom reset to default by thumbstick click");
+    }
     static bool image_navigation_armed = true;
     static bool browser_manga_navigation_armed = true;
     const float left_thumbstick_x = std::isfinite(input.left.thumbstick_x)
@@ -1635,13 +1650,7 @@ void vr_ui_render(void)
     if (!flat_perspective_view || (!current_player_state.loaded && !image_active))
     {
 
-        g_flat_perspective_world_orientation_valid = false;
-        g_flat_perspective_video_was_loaded = false;
-        g_flat_perspective_image_was_loaded = false;
-        g_flat_perspective_last_file_name[0] = '\0';
-        g_flat_perspective_last_image_path.clear();
         g_flat_image_zoom_scale = 1.0f;
-        vr_session_set_flat_perspective_world_orientation(nullptr, false);
     }
     else if (image_active)
     {
@@ -1654,10 +1663,9 @@ void vr_ui_render(void)
 
             g_flat_image_zoom_scale = 1.0f;
         }
-        if (!g_flat_perspective_world_orientation_valid || first_image)
+        if (!g_flat_perspective_world_orientation_valid)
         {
 
-            vr_session_reset_image_anchor();
             if (anchor_flat_perspective_view_to_head())
             {
 
@@ -1673,8 +1681,10 @@ void vr_ui_render(void)
             {
 
                 g_flat_perspective_last_image_path = current_image_state.path;
-                app_log("vr_ui", "Replacement image kept the existing world-space image anchor");
+                app_log("vr_ui", "Replacement image kept the existing world-space placement");
             }
+            g_flat_perspective_image_was_loaded = true;
+            g_flat_perspective_video_was_loaded = false;
             vr_session_set_flat_perspective_world_orientation(g_flat_perspective_world_orientation, true);
         }
     }
@@ -1684,7 +1694,7 @@ void vr_ui_render(void)
         const bool new_video = !g_flat_perspective_video_was_loaded ||
                                std::strcmp(g_flat_perspective_last_file_name,
                                            current_player_state.file_name) != 0;
-        if (!g_flat_perspective_world_orientation_valid || new_video)
+        if (!g_flat_perspective_world_orientation_valid)
         {
 
             if (anchor_flat_perspective_view_to_head())
@@ -1700,6 +1710,16 @@ void vr_ui_render(void)
         else
         {
 
+            if (new_video)
+            {
+
+                app_log("vr_ui", "New perspective video kept the existing world-space placement");
+            }
+            g_flat_perspective_video_was_loaded = true;
+            g_flat_perspective_image_was_loaded = false;
+            std::snprintf(g_flat_perspective_last_file_name,
+                          sizeof(g_flat_perspective_last_file_name), "%s",
+                          current_player_state.file_name);
             vr_session_set_flat_perspective_world_orientation(g_flat_perspective_world_orientation, true);
         }
     }
@@ -1833,32 +1853,10 @@ void vr_ui_render(void)
             if (left_pressed_edge)
             {
 
-                if (flat_perspective_view)
-                {
-
-                    if (image_active)
-                    {
-
-                        vr_session_reset_image_anchor();
-                    }
-                    anchor_flat_perspective_view_to_head();
-                }
-
                 begin_video_view_drag(0, input.left, flat_perspective_view);
             }
             else if (right_pressed_edge)
             {
-
-                if (flat_perspective_view)
-                {
-
-                    if (image_active)
-                    {
-
-                        vr_session_reset_image_anchor();
-                    }
-                    anchor_flat_perspective_view_to_head();
-                }
 
                 begin_video_view_drag(1, input.right, flat_perspective_view);
             }
