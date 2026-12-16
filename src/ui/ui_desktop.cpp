@@ -83,6 +83,81 @@
 namespace
 {
 
+    template <typename Value, typename DrawSlider>
+    bool slider_with_progress(Value* value, Value minimum, Value maximum,
+                              DrawSlider draw_slider)
+    {
+
+        ImDrawList* draw_list = ImGui::GetWindowDrawList();
+        ImDrawListSplitter splitter;
+        const ImVec2 frame_min = ImGui::GetCursorScreenPos();
+        const ImVec2 frame_max(frame_min.x + ImGui::CalcItemWidth(),
+                               frame_min.y + ImGui::GetFrameHeight());
+        const float frame_rounding = ImGui::GetStyle().FrameRounding;
+
+        splitter.Split(draw_list, 2);
+        splitter.SetCurrentChannel(draw_list, 1);
+
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+        ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+        const bool changed = draw_slider();
+        ImGui::PopStyleColor(3);
+
+        const bool hovered = ImGui::IsItemHovered();
+        const bool active = ImGui::IsItemActive();
+        const ImGuiCol frame_color_index = active ? ImGuiCol_FrameBgActive
+            : hovered ? ImGuiCol_FrameBgHovered : ImGuiCol_FrameBg;
+        const ImU32 frame_color = ImGui::GetColorU32(frame_color_index);
+        const float range = static_cast<float>(maximum) - static_cast<float>(minimum);
+        const float fraction = range > 0.0f
+            ? std::clamp((static_cast<float>(*value) - static_cast<float>(minimum)) / range,
+                         0.0f, 1.0f)
+            : 0.0f;
+
+        splitter.SetCurrentChannel(draw_list, 0);
+        draw_list->AddRectFilled(frame_min, frame_max, frame_color, frame_rounding);
+
+        if (fraction > 0.0f)
+        {
+
+            const ImVec2 fill_max(frame_min.x + (frame_max.x - frame_min.x) * fraction,
+                                  frame_max.y);
+            const float fill_alpha = active ? 0.96f : 0.84f;
+            const ImU32 fill_color = ImGui::GetColorU32(
+                ImVec4(0.28f, 0.42f, 0.51f, fill_alpha));
+            const ImDrawFlags fill_rounding_flags = fraction >= 1.0f
+                ? ImDrawFlags_RoundCornersAll : ImDrawFlags_RoundCornersLeft;
+            draw_list->AddRectFilled(frame_min, fill_max, fill_color,
+                                     frame_rounding, fill_rounding_flags);
+        }
+
+        splitter.Merge(draw_list);
+        return changed;
+    }
+
+    bool slider_int_with_progress(const char* label, int* value, int minimum,
+                                  int maximum, const char* format)
+    {
+
+        return slider_with_progress(value, minimum, maximum, [&]()
+        {
+
+            return ImGui::SliderInt(label, value, minimum, maximum, format);
+        });
+    }
+
+    bool slider_float_with_progress(const char* label, float* value, float minimum,
+                                    float maximum, const char* format)
+    {
+
+        return slider_with_progress(value, minimum, maximum, [&]()
+        {
+
+            return ImGui::SliderFloat(label, value, minimum, maximum, format);
+        });
+    }
+
     bool g_request_device_modal = false;
     bool g_device_modal_open = false;
     bool g_request_file_explorer = false;
@@ -761,9 +836,25 @@ namespace
         GLuint powershot_debug_left = 0;
         GLuint powershot_debug_right = 0;
         GLuint powershot_debug_off = 0;
+        GLuint battery_full = 0;
+        GLuint battery_quarter = 0;
+        GLuint battery_low = 0;
+        GLuint battery_empty = 0;
     };
 
     PlayerIcons g_icons;
+
+    GLuint battery_icon_for_level(int battery)
+    {
+
+        if (battery >= 80)
+            return g_icons.battery_full;
+        if (battery >= 50)
+            return g_icons.battery_quarter;
+        if (battery >= 20)
+            return g_icons.battery_low;
+        return g_icons.battery_empty;
+    }
 
     bool g_icons_loaded = false;
     bool g_wic_ready = false;
@@ -931,6 +1022,10 @@ namespace
         g_icons.powershot_debug_left = load_png_texture(resource_directory / "debug_shot_left.png");
         g_icons.powershot_debug_right = load_png_texture(resource_directory / "debug_shot_right.png");
         g_icons.powershot_debug_off = load_png_texture(resource_directory / "debug_shot_off.png");
+        g_icons.battery_full = load_png_texture(resource_directory / "battery-full.png");
+        g_icons.battery_quarter = load_png_texture(resource_directory / "battery-quarter.png");
+        g_icons.battery_low = load_png_texture(resource_directory / "battery-low.png");
+        g_icons.battery_empty = load_png_texture(resource_directory / "battery-empty.png");
     }
 
     bool draw_icon_button(const char* id, GLuint texture, const char* fallback, float size)
@@ -2568,8 +2663,8 @@ namespace
                 }
                 float depth_strength = manga_scene_renderer_get_depth_strength();
                 ImGui::BeginDisabled(!scene_enabled);
-                if (ImGui::SliderFloat("Depth strength", &depth_strength,
-                                       0.0f, 0.30f, "%.2f m"))
+                if (slider_float_with_progress("Depth strength", &depth_strength,
+                                               0.0f, 0.30f, "%.2f m"))
                 {
 
                     manga_scene_renderer_set_depth_strength(depth_strength);
@@ -3243,8 +3338,8 @@ namespace
             }
 
             ImGui::SetNextItemWidth(ui_scale_for_current_context(300.0f));
-            const bool scale_changed = ImGui::SliderInt("GUI scale", &g_gui_scale_slider_percent,
-                                                        min_scale_percent, max_scale_percent, "%d%%");
+            const bool scale_changed = slider_int_with_progress("GUI scale", &g_gui_scale_slider_percent,
+                                                                min_scale_percent, max_scale_percent, "%d%%");
             if (scale_changed)
             {
                 
@@ -3494,8 +3589,8 @@ namespace
 
             int alignment_percent = static_cast<int>(std::lround(format.stereo_horizontal_offset * 100.0));
             ImGui::SetNextItemWidth(combo_width);
-            if (ImGui::SliderInt("SBS horizontal alignment", &alignment_percent,
-                                 -50, 50, "%+d%%"))
+            if (slider_int_with_progress("SBS horizontal alignment", &alignment_percent,
+                                         -50, 50, "%+d%%"))
             {
 
                 format.stereo_horizontal_offset = static_cast<double>(alignment_percent) / 100.0;
@@ -3901,18 +3996,18 @@ static void draw_vr_ar_settings_popup(const ImVec2& button_max,
         ImGui::Separator();
         ImGui::TextUnformatted("TUNING");
         ImGui::SetNextItemWidth(-1.0f);
-        ImGui::SliderFloat("Similarity", &g_chroma_key_settings.threshold,
-                           0.01f, 0.55f, "%.2f");
+        slider_float_with_progress("Similarity", &g_chroma_key_settings.threshold,
+                                    0.01f, 0.55f, "%.2f");
         ImGui::SetNextItemWidth(-1.0f);
-        ImGui::SliderFloat("Edge softness", &g_chroma_key_settings.softness,
-                           0.001f, 0.25f, "%.3f");
+        slider_float_with_progress("Edge softness", &g_chroma_key_settings.softness,
+                                    0.001f, 0.25f, "%.3f");
 
         if (ImGui::TreeNodeEx("Advanced", ImGuiTreeNodeFlags_None))
         {
 
             ImGui::SetNextItemWidth(-1.0f);
-            ImGui::SliderFloat("Spill reduction", &g_chroma_key_settings.spill_suppression,
-                               0.0f, 1.0f, "%.2f");
+            slider_float_with_progress("Spill reduction", &g_chroma_key_settings.spill_suppression,
+                                        0.0f, 1.0f, "%.2f");
             ImGui::Checkbox("Protect separate subject areas", &g_chroma_key_settings.edge_connected);
             ImGui::Checkbox("Matte preview", &g_chroma_key_settings.matte_preview);
             if (g_chroma_key_settings.matte_preview)
@@ -4167,18 +4262,33 @@ static void draw_playback_bar_body(GLFWwindow* window, char* status, size_t stat
 
     const float device_bar_width = ui_scale_for_current_context(160.0f);
     const float device_bar_gap = ui_scale_for_current_context(8.0f);
+    const float control_size = ui_scale_for_current_context(30.0f);
+    const float control_gap = ui_scale_for_current_context(9.0f);
+    const float control_group_width = control_size * 3.0f + control_gap * 2.0f;
+    const float device_start_x = ui_scale_for_current_context(14.0f);
+    const float control_group_left = (content_width - control_group_width) * 0.5f;
+    const float device_right_gap = ui_scale_for_current_context(10.0f);
+    const int connected_slider_count = static_cast<int>(powershot_state.connected) +
+        static_cast<int>(powerblow_state.connected);
+    const float device_area_width = std::max(0.0f,
+        control_group_left - device_start_x - device_right_gap);
+    const float keon_button_available_width = device_area_width -
+        connected_slider_count * (device_bar_width + device_bar_gap);
+    const float keon_button_width = keon2_state.connected
+        ? std::clamp(keon_button_available_width, 0.0f, device_bar_width)
+        : 0.0f;
 
-    float device_x = ui_scale_for_current_context(14.0f);
+    float device_x = device_start_x;
 
     auto draw_device_limit_bar = [&](const char* id, const char* label,
-                                     const char* battery, int* value,
+                                     GLuint battery_icon, int* value,
                                      void (*set_limit)(int))
     {
 
         ImGui::SetCursorPos(ImVec2(device_x, row_y + ui_scale_for_current_context(2.0f)));
         ImGui::SetNextItemWidth(device_bar_width);
         
-        if (ImGui::SliderInt(id, value, 0, 100, ""))
+        if (slider_int_with_progress(id, value, 0, 100, ""))
         {
 
             set_limit(*value);
@@ -4187,48 +4297,134 @@ static void draw_playback_bar_body(GLFWwindow* window, char* status, size_t stat
         const ImVec2 bar_min = ImGui::GetItemRectMin();
         const ImVec2 bar_max = ImGui::GetItemRectMax();
         const float text_y = bar_min.y + ((bar_max.y - bar_min.y) - ImGui::GetTextLineHeight()) * 0.5f;
+        const float text_padding = ui_scale_for_current_context(7.0f);
+        float label_left = bar_min.x + text_padding;
         ImDrawList* bar_draw = ImGui::GetWindowDrawList();
-        bar_draw->AddText(ImVec2(bar_min.x + ui_scale_for_current_context(7.0f), text_y),
+
+        if (battery_icon != 0)
+        {
+
+            const float icon_size = ui_scale_for_current_context(20.0f);
+            const float icon_left_padding = ui_scale_for_current_context(5.0f);
+            const float icon_text_gap = ui_scale_for_current_context(4.0f);
+            const ImVec2 icon_min(bar_min.x + icon_left_padding,
+                bar_min.y + ((bar_max.y - bar_min.y) - icon_size) * 0.5f);
+            bar_draw->AddImage((ImTextureID)(intptr_t)battery_icon, icon_min,
+                               ImVec2(icon_min.x + icon_size, icon_min.y + icon_size));
+            label_left = icon_min.x + icon_size + icon_text_gap;
+        }
+
+        bar_draw->PushClipRect(ImVec2(label_left, bar_min.y),
+                               ImVec2(bar_max.x - text_padding, bar_max.y), true);
+        bar_draw->AddText(ImVec2(label_left, text_y),
                           IM_COL32(255, 255, 255, 255), label);
-        const ImVec2 battery_size = ImGui::CalcTextSize(battery);
-        bar_draw->AddText(ImVec2(bar_max.x - battery_size.x - ui_scale_for_current_context(7.0f), text_y),
-                          IM_COL32(235, 239, 245, 255), battery);
+        bar_draw->PopClipRect();
+
         device_x += device_bar_width + device_bar_gap;
     };
 
-    if (powerblow_state.connected)
+    if (keon2_state.connected && keon_button_width > 0.0f)
     {
 
-        char battery[24] = "--";
-        if (powerblow_state.battery_valid)
-            std::snprintf(battery, sizeof(battery), "%d%%", powerblow_state.battery);
-        draw_device_limit_bar("##PowerBlowMaxIntensity", "PowerBlow", battery,
-                              &max_blow_intensity, powerblow_set_max_intensity);
+        const GLuint battery_icon = keon2_state.battery_valid
+            ? battery_icon_for_level(keon2_state.battery)
+            : 0;
+
+        const ImVec4 button_color = keon2_state.enabled
+            ? ImVec4(0.20f, 0.38f, 0.52f, 1.00f)
+            : ImVec4(0.13f, 0.15f, 0.19f, 1.00f);
+        const ImVec4 button_hovered_color = keon2_state.enabled
+            ? ImVec4(0.24f, 0.46f, 0.62f, 1.00f)
+            : ImVec4(0.19f, 0.23f, 0.29f, 1.00f);
+        const ImVec4 button_active_color = keon2_state.enabled
+            ? ImVec4(0.16f, 0.32f, 0.44f, 1.00f)
+            : ImVec4(0.22f, 0.27f, 0.34f, 1.00f);
+
+        ImGui::SetCursorPos(ImVec2(device_x, row_y + ui_scale_for_current_context(2.0f)));
+        ImGui::PushStyleColor(ImGuiCol_Button, button_color);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, button_hovered_color);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, button_active_color);
+        if (ImGui::Button("##Keon2EnabledToggle", ImVec2(keon_button_width, 0.0f)))
+        {
+
+            keon2_set_enabled(!keon2_state.enabled);
+        }
+        ImGui::PopStyleColor(3);
+
+        const ImVec2 bar_min = ImGui::GetItemRectMin();
+        const ImVec2 bar_max = ImGui::GetItemRectMax();
+        const float text_y = bar_min.y + ((bar_max.y - bar_min.y) - ImGui::GetTextLineHeight()) * 0.5f;
+        const float text_padding = ui_scale_for_current_context(5.0f);
+        float label_left = bar_min.x + text_padding;
+        ImDrawList* button_draw = ImGui::GetWindowDrawList();
+        button_draw->PushClipRect(bar_min, bar_max, true);
+
+        if (battery_icon != 0)
+        {
+
+            const float icon_left_padding = ui_scale_for_current_context(5.0f);
+            const float icon_text_gap = ui_scale_for_current_context(4.0f);
+            const float available_icon_width = bar_max.x - bar_min.x -
+                icon_left_padding - text_padding - icon_text_gap;
+            const float icon_size = std::min(ui_scale_for_current_context(22.0f),
+                                             std::max(0.0f, available_icon_width));
+
+            if (icon_size >= ui_scale_for_current_context(10.0f))
+            {
+
+                const ImVec2 icon_min(bar_min.x + icon_left_padding,
+                    bar_min.y + ((bar_max.y - bar_min.y) - icon_size) * 0.5f);
+                button_draw->AddImage((ImTextureID)(intptr_t)battery_icon, icon_min,
+                                      ImVec2(icon_min.x + icon_size, icon_min.y + icon_size));
+                label_left = icon_min.x + icon_size + icon_text_gap;
+            }
+        }
+
+        if (bar_max.x - text_padding > label_left)
+        {
+
+            button_draw->PushClipRect(ImVec2(label_left, bar_min.y),
+                                      ImVec2(bar_max.x - text_padding, bar_max.y), true);
+            button_draw->AddText(ImVec2(label_left, text_y),
+                                 IM_COL32(255, 255, 255, 255), "Keon 2");
+            button_draw->PopClipRect();
+        }
+
+        button_draw->PopClipRect();
+
+        if (ImGui::IsItemHovered())
+        {
+
+            ImGui::SetTooltip(keon2_state.enabled
+                ? "Keon 2 output is enabled. Click to disable."
+                : "Keon 2 output is disabled. Click to enable.");
+        }
+
+        device_x += keon_button_width + device_bar_gap;
     }
 
     if (powershot_state.connected)
     {
 
-        char battery[24] = "--";
-        if (powershot_state.battery_valid)
-            std::snprintf(battery, sizeof(battery), "%d%%", powershot_state.battery);
-        draw_device_limit_bar("##PowerShotMaxIntensity", "PowerShot max", battery,
+        const GLuint battery_icon = powershot_state.battery_valid
+            ? battery_icon_for_level(powershot_state.battery)
+            : 0;
+        draw_device_limit_bar("##PowerShotMaxIntensity", "PowerShot Max", battery_icon,
                               &max_shot_intensity, powershot_set_max_intensity);
     }
 
-    if (keon2_state.battery_valid)
+    if (powerblow_state.connected)
     {
 
-        ImGui::SetCursorPos(ImVec2(device_x + ui_scale_for_current_context(2.0f),
-                                   row_y + ui_scale_for_current_context(7.0f)));
-        ImGui::TextDisabled("Keon 2: %d%%", keon2_state.battery);
+        const GLuint battery_icon = powerblow_state.battery_valid
+            ? battery_icon_for_level(powerblow_state.battery)
+            : 0;
+        draw_device_limit_bar("##PowerBlowMaxIntensity", "PowerBlow Max", battery_icon,
+                              &max_blow_intensity, powerblow_set_max_intensity);
     }
 
     ImGui::SetCursorPosY(row_y);
 
-    const float control_size = ui_scale_for_current_context(30.0f);
-    const float control_gap = ui_scale_for_current_context(9.0f);
-    const float control_group_width = control_size * 3.0f + control_gap * 2.0f;
     ImGui::SetCursorPosX((content_width - control_group_width) * 0.5f);
 
     if (draw_icon_button("##SkipBack", g_icons.backwards, "-10", control_size))
@@ -4300,58 +4496,19 @@ static void draw_playback_bar_body(GLFWwindow* window, char* status, size_t stat
     const float depth_button_width = show_depth_button ? 56.0f : 0.0f;
     const float depth_button_gap = show_depth_button ? 8.0f : 0.0f;
     const float depth_button_right_padding = show_depth_button ? 7.0f : 0.0f;
+    const float toggle_volume_gap = show_ar_button ? ar_button_gap :
+        (show_depth_button ? depth_button_gap : 0.0f);
+    const float toggle_group_width = ar_button_width + depth_button_width +
+        (show_ar_button && show_depth_button ? depth_button_gap : 0.0f) +
+        toggle_volume_gap;
+    const float controls_left = ImGui::GetWindowContentRegionMax().x - volume_group_width -
+        toggle_group_width - depth_button_right_padding;
+    float controls_x = controls_left;
     const float playback_bar_top_y = ImGui::GetWindowPos().y;
-    ImGui::SetCursorPos(ImVec2(ImGui::GetWindowContentRegionMax().x - volume_group_width -
-                               ar_button_width - ar_button_gap - depth_button_width -
-                               depth_button_gap - depth_button_right_padding, row_y));
-    if (draw_icon_button("##Mute", muted ? g_icons.mute : g_icons.speakers,
-                         muted ? "M" : "S", ui_scale_for_current_context(28.0f)))
-    {
-
-        if (muted)
-        {
-
-            muted = false;
-            volume = g_previous_volume > 0.0f ? g_previous_volume : 1.0f;
-
-            media_player_set_muted(false);
-            media_player_set_volume(volume * 100.0);
-        }
-        else
-        {
-
-            g_previous_volume = volume > 0.0f ? volume : g_previous_volume;
-            muted = true;
-            volume = 0.0f;
-
-            media_player_set_muted(true);
-        }
-    }
-    ImGui::SameLine(0.0f, ui_scale_for_current_context(7.0f));
-    ImGui::SetNextItemWidth(ui_scale_for_current_context(112.0f));
-    
-    if (ImGui::SliderFloat("##Volume", &volume, 0.0f, 1.0f, ""))
-    {
-
-        muted = volume <= 0.0f;
-        
-        if (!muted)
-        {
-
-            g_previous_volume = volume;
-        }
-
-        media_player_set_volume(volume * 100.0);
-        media_player_set_muted(muted);
-    }
-
-    ImGui::SameLine(0.0f, ui_scale_for_current_context(8.0f));
-    ImGui::Text("%.0f%%", volume * 100.0f);
-
     if (show_ar_button)
     {
 
-        ImGui::SameLine(0.0f, ar_button_gap);
+        ImGui::SetCursorPos(ImVec2(controls_x, row_y));
         const bool ar_available = vr_session_alpha_blend_available();
         const bool ar_enabled = vr_session_alpha_blend_enabled();
 
@@ -4444,13 +4601,19 @@ static void draw_playback_bar_body(GLFWwindow* window, char* status, size_t stat
 
             draw_vr_ar_settings_popup(ar_button_max, playback_bar_top_y, status, status_size);
         }
+        controls_x += ar_button_width;
     }
 
     if (show_depth_button)
     {
 
-        ImGui::SetCursorPos(ImVec2(ImGui::GetWindowContentRegionMax().x -
-            depth_button_width - depth_button_right_padding, row_y));
+        if (show_ar_button)
+        {
+
+            controls_x += depth_button_gap;
+        }
+
+        ImGui::SetCursorPos(ImVec2(controls_x, row_y));
         const bool depth_enabled = depth_state.enabled;
         if (depth_enabled)
         {
@@ -4519,7 +4682,59 @@ static void draw_playback_bar_body(GLFWwindow* window, char* status, size_t stat
                     ? "Enable Depth Anything V2 for the current image. The original remains visible until its 2.5D result is ready."
                     : "Preload Depth Anything V2 into GPU memory for the next image."));
         }
+        controls_x += depth_button_width;
     }
+
+    if (show_ar_button || show_depth_button)
+    {
+
+        controls_x += toggle_volume_gap;
+    }
+
+    ImGui::SetCursorPos(ImVec2(controls_x, row_y));
+    if (draw_icon_button("##Mute", muted ? g_icons.mute : g_icons.speakers,
+                         muted ? "M" : "S", ui_scale_for_current_context(28.0f)))
+    {
+
+        if (muted)
+        {
+
+            muted = false;
+            volume = g_previous_volume > 0.0f ? g_previous_volume : 1.0f;
+
+            media_player_set_muted(false);
+            media_player_set_volume(volume * 100.0);
+        }
+        else
+        {
+
+            g_previous_volume = volume > 0.0f ? volume : g_previous_volume;
+            muted = true;
+            volume = 0.0f;
+
+            media_player_set_muted(true);
+        }
+    }
+    ImGui::SameLine(0.0f, ui_scale_for_current_context(7.0f));
+    ImGui::SetNextItemWidth(ui_scale_for_current_context(112.0f));
+
+    if (slider_float_with_progress("##Volume", &volume, 0.0f, 1.0f, ""))
+    {
+
+        muted = volume <= 0.0f;
+
+        if (!muted)
+        {
+
+            g_previous_volume = volume;
+        }
+
+        media_player_set_volume(volume * 100.0);
+        media_player_set_muted(muted);
+    }
+
+    ImGui::SameLine(0.0f, ui_scale_for_current_context(8.0f));
+    ImGui::Text("%.0f%%", volume * 100.0f);
 
     if (g_drawing_vr_panel && manga_scene_renderer_has_scene())
     {
@@ -4536,8 +4751,8 @@ static void draw_playback_bar_body(GLFWwindow* window, char* status, size_t stat
         float depth_strength = manga_scene_renderer_get_depth_strength();
         ImGui::BeginDisabled(!scene_enabled);
         ImGui::SetNextItemWidth(ui_scale_for_current_context(360.0f));
-        if (ImGui::SliderFloat("Depth strength", &depth_strength,
-                               0.0f, 0.30f, "%.2f m"))
+        if (slider_float_with_progress("Depth strength", &depth_strength,
+                                       0.0f, 0.30f, "%.2f m"))
         {
 
             manga_scene_renderer_set_depth_strength(depth_strength);

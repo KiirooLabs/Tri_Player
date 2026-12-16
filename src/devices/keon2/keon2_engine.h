@@ -31,6 +31,12 @@
  *   Hold at the last measured/successfully sent position. It is safe to request
  *   from a worker thread and is used when another input source relinquishes control.
  *
+ * keon2_set_enabled(enabled) / keon2_is_enabled()
+ *   Enable or disable normal Keon motion output. Disabling discards pending manual
+ *   commands, stops script/live-input movement, and requests a hold. Re-enabling
+ *   resynchronizes script playback to the current media clock. Calibration is also
+ *   blocked while disabled and stops if the output is disabled during a run.
+ *
  * keon2_script_suspend() / keon2_get_last_position()
  *   Suspend the internal funscript scheduler so it cannot continue extrapolating an
  *   old media clock while another source controls the device, and query the last
@@ -70,7 +76,8 @@
  *   not a replacement for the calibrated travel model.
  *
  * keon2_log_chars() logs discovered GATT characteristics/capability flags.
- * keon2_get_stats(stats) copies write duration/count/failure and battery statistics.
+ * keon2_get_stats(stats) copies write duration/count/failure, battery, connection,
+ * and output-enabled state.
  *
  * IMPORTANT CONTRACTS
  * -------------------
@@ -94,6 +101,8 @@ typedef struct {
     long writes, failures;
     int battery;
     int battery_valid;
+    int connected;
+    int enabled;
 } Keon2Stats;
 
 int  keon2_start(void);
@@ -103,6 +112,8 @@ void keon2_disconnect(void);
 
 void keon2_move(int pos, int speed_byte);
 void keon2_hold(void);
+void keon2_set_enabled(int enabled);
+int  keon2_is_enabled(void);
 void keon2_script_suspend(void);
 int  keon2_get_last_position(void);
 void keon2_set_with_response(int yes);

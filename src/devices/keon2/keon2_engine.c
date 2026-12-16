@@ -46,6 +46,7 @@ static long       g_next;
 static int        g_posd;
 
 static volatile LONG g_last_pos = -1;
+static volatile LONG g_enabled = 1;
 
 static volatile LONG g_with_resp = 0;
 static volatile LONG g_halt_req;
@@ -129,8 +130,10 @@ void keon2_set_with_response(int y) { InterlockedExchange(&g_with_resp, y ? 1 : 
 static LONGLONG g_fail_log_qpc;
 static long     g_fail_suppressed;
 
-static int tx(int pos, int spd) 
+static int tx(int pos, int spd, int allow_disabled)
 {
+
+    if (!allow_disabled && !InterlockedCompareExchange(&g_enabled, 0, 0)) return 0;
 
     char err[200];
 
@@ -193,6 +196,53 @@ static DWORD g_last_battery_poll = 0;
 
 static int last_pos_value(void) { return (int)InterlockedCompareExchange(&g_last_pos, 0, 0); }
 
+static LONG request_halt(void)
+{
+
+    if (!g_thread || !g_evt || !g_halt_done_evt || !ble_is_connected()) return 0;
+
+    EnterCriticalSection(&g_cs);
+    g_mb_valid = 0;
+    LeaveCriticalSection(&g_cs);
+
+    const LONG request_generation = InterlockedIncrement(&g_halt_req);
+    SetEvent(g_evt);
+    return request_generation;
+}
+
+void keon2_set_enabled(int enabled)
+{
+
+    const LONG next_enabled = enabled ? 1 : 0;
+    const LONG previous_enabled = InterlockedExchange(&g_enabled, next_enabled);
+
+    if (previous_enabled == next_enabled) return;
+
+    if (next_enabled)
+    {
+
+        if (g_cs_init)
+        {
+
+            EnterCriticalSection(&g_cs);
+            g_resync = 1;
+            LeaveCriticalSection(&g_cs);
+        }
+
+        if (g_evt) SetEvent(g_evt);
+        return;
+    }
+
+    InterlockedExchange(&g_calib_req, 0);
+    request_halt();
+}
+
+int keon2_is_enabled(void)
+{
+
+    return InterlockedCompareExchange(&g_enabled, 0, 0) != 0;
+}
+
 static void do_halt(void) 
 {
 
@@ -213,11 +263,13 @@ static void do_halt(void)
     if (ok) app_log("keon2", "HALT: status read %d mm -> hold at %d (last commanded %d)", raw_mm, unit, last_pos);
     else    app_log("keon2", "HALT: status read failed (%s) -> hold at last commanded %d", err, last_pos);
 
-    tx(unit, 24);
+    tx(unit, 24, 1);
 }
 
 void keon2_move(int pos, int spd) 
 {
+
+    if (!keon2_is_enabled()) return;
 
     EnterCriticalSection(&g_cs);
 
@@ -236,17 +288,8 @@ int keon2_get_last_position(void)
 void keon2_hold(void) 
 {
 
-    if (!g_thread || !g_evt || !g_halt_done_evt || !ble_is_connected()) return;
-
-    EnterCriticalSection(&g_cs);
-
-    g_mb_valid = 0;
-
-    LeaveCriticalSection(&g_cs);
-
-    const LONG request_generation = InterlockedIncrement(&g_halt_req);
-
-    SetEvent(g_evt);
+    const LONG request_generation = request_halt();
+    if (!request_generation) return;
 
     const DWORD started_at = GetTickCount();
 
@@ -333,7 +376,7 @@ static void script_tick(void)
 
     EnterCriticalSection(&g_cs);
 
-    if (g_n >= 2 && g_clk_playing) 
+    if (keon2_is_enabled() && g_n >= 2 && g_clk_playing)
     {
 
         double t = (double)g_clk_media + (double)(qpc() - g_clk_qpc) * 1000.0 / (double)g_qpf.QuadPart + (double)g_lead_ms;
@@ -421,7 +464,7 @@ static void script_tick(void)
     }
 
     LeaveCriticalSection(&g_cs);
-    if (do_send) tx(pos, spd);
+    if (do_send) tx(pos, spd, 0);
 }
 
 static void hex_of(const uint8_t *d, size_t n, char *o, size_t on) 
@@ -445,7 +488,7 @@ static int read_pos(const BleChar *c, int *mm, double *fine, char *hx, size_t hn
 
 typedef struct { double t, mm; } CalS;
 
-static int sleep_run(int ms) { while (ms > 0 && g_run) { Sleep(ms > 20 ? 20 : ms); ms -= 20; } return g_run; }
+static int sleep_run(int ms) { while (ms > 0 && g_run && keon2_is_enabled()) { Sleep(ms > 20 ? 20 : ms); ms -= 20; } return g_run && keon2_is_enabled(); }
 
 static void run_calib(void) 
 {
@@ -473,16 +516,16 @@ static void run_calib(void)
     fprintf(g, "dist,speed_byte,final_mm,t10_ms,t90_ms,avg_mm_per_s_10_90,samples\n");
     
     static CalS S[600];
-    for (size_t d = 0; d < sizeof dists / sizeof *dists && g_run; d++)
+    for (size_t d = 0; d < sizeof dists / sizeof *dists && g_run && keon2_is_enabled(); d++)
     
-    for (size_t s = 0; s < sizeof speeds / sizeof *speeds && g_run; s++) 
+    for (size_t s = 0; s < sizeof speeds / sizeof *speeds && g_run && keon2_is_enabled(); s++)
     {
 
         int dist = dists[d], sp = speeds[s], mm; double fine; char hx[128];
         snprintf(g_calib_msg, sizeof g_calib_msg, "calib d=%d b=%02X: homing", dist, sp);
-        tx(0, 0x40);
-        
-        for (int i = 0; i < 60 && g_run; i++) 
+        tx(0, 0x40, 0);
+
+        for (int i = 0; i < 60 && g_run && keon2_is_enabled(); i++)
         {
 
             if (read_pos(&ch[si], &mm, &fine, hx, sizeof hx) && mm <= 4) break;
@@ -492,19 +535,20 @@ static void run_calib(void)
         if (!sleep_run(400)) break;
         
         snprintf(g_calib_msg, sizeof g_calib_msg, "calib d=%d b=%02X: stroke", dist, sp);
-        LONGLONG t0 = qpc(); tx(dist, sp);
+        LONGLONG t0 = qpc(); tx(dist, sp, 0);
         int ns = 0; double last_change = 0, last_fine = -999;
         
         for (;;) 
         {
 
+            if (!g_run || !keon2_is_enabled()) break;
             double tb = ms_since(t0);
             if (!read_pos(&ch[si], &mm, &fine, hx, sizeof hx)) { Sleep(10); if (tb > 14000) break; continue; }
             double ta = ms_since(t0);
             fprintf(f, "%d,%d,%.1f,%.1f,%d,%.1f,%s\n", dist, sp, tb, ta, mm, fine, hx);
             if (ns < 600) { S[ns].t = (tb + ta) / 2.0; S[ns].mm = fine; ns++; }
             if (fabs(fine - last_fine) > 1.0) { last_change = ta; last_fine = fine; }
-            if (!g_run || ta > 14000.0) break;
+            if (!g_run || !keon2_is_enabled() || ta > 14000.0) break;
             if (ta > 400.0 && ta - last_change > 700.0) break;
         }
         fflush(f);
@@ -523,13 +567,15 @@ static void run_calib(void)
         fflush(g);
     }
 
-    tx(0, 0x40);
+    tx(0, 0x40, 0);
     
     fclose(f); fclose(g);
-    snprintf(g_calib_msg, sizeof g_calib_msg, "calib done -> keon2_calib.csv, keon2_calib_summary.csv");
+    snprintf(g_calib_msg, sizeof g_calib_msg, keon2_is_enabled()
+        ? "calib done -> keon2_calib.csv, keon2_calib_summary.csv"
+        : "calib stopped: Keon 2 output disabled");
 }
 
-void keon2_calib_start(void) { InterlockedExchange(&g_calib_req, 1); SetEvent(g_evt); }
+void keon2_calib_start(void) { if (keon2_is_enabled()) { InterlockedExchange(&g_calib_req, 1); SetEvent(g_evt); } }
 
 int  keon2_calib_running(char *st, size_t n) 
 {
@@ -577,7 +623,7 @@ static DWORD WINAPI worker(LPVOID arg)
         v = g_mb_valid; pos = g_mb_pos; spd = g_mb_spd; g_mb_valid = 0;
         
         LeaveCriticalSection(&g_cs);
-        if (v) tx(pos, spd);
+        if (v) tx(pos, spd, 0);
         const LONG halt_requested = InterlockedCompareExchange(&g_halt_req, 0, 0);
         const LONG halt_completed = InterlockedCompareExchange(&g_halt_done, 0, 0);
         
@@ -651,6 +697,7 @@ int keon2_start(void)
 
     InterlockedExchange(&g_disconnect_req, 0);
     InterlockedExchange(&g_halt_req, 0);
+    InterlockedExchange(&g_enabled, 1);
     InterlockedExchange(&g_halt_done, 0);
 
     g_run = 1;
@@ -731,4 +778,5 @@ void keon2_get_stats(Keon2Stats *s)
 
     s->last_us = g_w_last_us; s->max_us = g_w_max_us; s->writes = g_w_count; s->failures = g_w_fail;
     s->battery = (int)g_battery; s->battery_valid = (int)g_battery_valid;
+    s->connected = ble_is_connected() != 0; s->enabled = keon2_is_enabled();
 }
