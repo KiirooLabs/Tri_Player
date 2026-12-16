@@ -452,7 +452,17 @@ void switch_active_panel_pose(bool browser_page_active)
 
     save_active_panel_pose();
     g_active_pose_is_browser = browser_page_active;
-    const bool have_saved_pose = browser_page_active ? g_browser_panel_pose_saved : g_menu_panel_pose_saved;
+    bool have_saved_pose = browser_page_active ? g_browser_panel_pose_saved : g_menu_panel_pose_saved;
+
+    if (browser_page_active && !have_saved_pose && g_menu_panel_pose_saved)
+    {
+
+        std::memcpy(g_browser_panel_position, g_menu_panel_position, sizeof(g_browser_panel_position));
+        std::memcpy(g_browser_panel_orientation, g_menu_panel_orientation, sizeof(g_browser_panel_orientation));
+        g_browser_panel_pose_saved = true;
+        have_saved_pose = true;
+        app_log("vr_ui", "Initial Browser panel inherited Main Menu world-space placement");
+    }
 
     if (have_saved_pose)
     {
@@ -476,7 +486,7 @@ void switch_active_panel_pose(bool browser_page_active)
 float keyboard_world_scale()
 {
 
-    return std::max(1.0f, g_browser_resolution_scale);
+    return 1.0f;
 }
 
 float keyboard_canvas_width_px()
@@ -512,7 +522,7 @@ void initialize_keyboard_panel_pose(void)
     if (!g_panel_pose_initialized)
         ensure_panel_pose_near_head();
 
-    const float local_offset[3] = {0.0f, -0.28f, 0.10f};
+    const float local_offset[3] = {0.0f, -0.28f, 0.25f};
     float world_offset[3] = {};
     rotate_vector(g_panel_orientation, local_offset, world_offset);
     for (int axis = 0; axis < 3; ++axis)
@@ -2218,6 +2228,17 @@ void vr_ui_render(void)
         g_pointer_fast_motion_was_active = false;
         g_pointer_catchup_active = false;
     }
+    else if (g_browser_pointer_drag_captured && browser_page_active && !keyboard_active)
+    {
+
+        g_smoothed_pointer_x = raw_pointer_x;
+        g_smoothed_pointer_y = raw_pointer_y;
+        g_last_raw_pointer_x = raw_pointer_x;
+        g_last_raw_pointer_y = raw_pointer_y;
+        g_pointer_fast_motion_was_active = false;
+        g_pointer_catchup_active = false;
+        g_pointer_filter_initialized = true;
+    }
     else if (!g_pointer_filter_initialized || hand_changed)
     {
 
@@ -2328,7 +2349,11 @@ void vr_ui_render(void)
     constexpr float kScrollRate = 18.0f;
     const float raw_scroll = active_hand->thumbstick_y;
     const float raw_scroll_magnitude = std::fabs(raw_scroll);
-    const bool scroll_active = !keyboard_active && g_panel_visible && pointer_hit && !g_browser_panel_positioning &&
+    const bool main_menu_bookmarks_hovered =
+        ui_vr_main_menu_bookmarks_scroll_area_contains(pointer_x, pointer_y);
+    const bool scroll_active = (browser_page_active || main_menu_bookmarks_hovered) &&
+                               !keyboard_active && g_panel_visible && pointer_hit &&
+                               !g_browser_panel_positioning &&
                                !g_browser_pointer_drag_captured && !g_browser_resolution_dragging &&
                                std::isfinite(raw_scroll) &&
                                raw_scroll_magnitude > kScrollDeadzone;

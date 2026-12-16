@@ -204,7 +204,7 @@ namespace
     float g_vr_ar_pending_sample_radii[3] = {};
 
     constexpr float kVrPlaybackUiScale = 1.20f;
-    constexpr float kVrPlaybackBottomPadding = 24.0f;
+    constexpr float kVrPlaybackBottomPadding = 30.0f;
     constexpr float kMinGuiScale = 0.75f;
     constexpr float kMaxGuiScale = 3.00f;
 
@@ -230,6 +230,9 @@ namespace
 
 
     VrPanelPage g_vr_panel_page = VrPanelPage::Closed;
+    ImVec2 g_vr_main_menu_bookmarks_scroll_min(0.0f, 0.0f);
+    ImVec2 g_vr_main_menu_bookmarks_scroll_max(0.0f, 0.0f);
+    bool g_vr_main_menu_bookmarks_scroll_area_valid = false;
     bool g_vr_explorer_initialized = false;
     bool g_help_open = false;
     bool g_help_open_requested = false;
@@ -4227,9 +4230,6 @@ static void draw_playback_bar_body(GLFWwindow* window, char* status, size_t stat
 {
 
     const bool scale_vr_playback_ui = g_drawing_vr_panel;
-    const float playback_bottom_padding = scale_vr_playback_ui &&
-        g_vr_panel_page == VrPanelPage::Closed
-        ? kVrPlaybackBottomPadding : 0.0f;
     auto push_vr_playback_ui_scale = [&]()
     {
 
@@ -5979,6 +5979,9 @@ static void draw_vr_explorer_overlay(float width)
 
     const float available_height = std::max(160.0f, ImGui::GetContentRegionAvail().y);
     ImGui::BeginChild("VRExplorerSidebar", ImVec2(sidebar_width, available_height), ImGuiChildFlags_Borders);
+    const ImVec2 sidebar_position = ImGui::GetWindowPos();
+    const ImVec2 sidebar_content_min = ImGui::GetWindowContentRegionMin();
+    const ImVec2 sidebar_content_max = ImGui::GetWindowContentRegionMax();
    
     if (ImGui::Button("Browser", ImVec2(-1.0f, 38.0f)))
     {
@@ -6014,6 +6017,7 @@ static void draw_vr_explorer_overlay(float width)
 
     ImGui::Spacing();
     ImGui::Separator();
+    const ImVec2 website_bookmarks_region_start = ImGui::GetCursorScreenPos();
     ImGui::TextDisabled("SAVED WEBSITES");
 
     const std::vector<BrowserBookmark> website_bookmarks = browser_view_get_bookmarks();
@@ -6062,6 +6066,23 @@ static void draw_vr_explorer_overlay(float width)
 
         ImGui::TextWrapped("Use the Browser star to save a website.");
     }
+
+    const ImVec2 website_bookmarks_region_end = ImGui::GetCursorScreenPos();
+    const ImVec2 sidebar_content_min_screen(
+        sidebar_position.x + sidebar_content_min.x,
+        sidebar_position.y + sidebar_content_min.y);
+    const ImVec2 sidebar_content_max_screen(
+        sidebar_position.x + sidebar_content_max.x,
+        sidebar_position.y + sidebar_content_max.y);
+    g_vr_main_menu_bookmarks_scroll_min = ImVec2(
+        sidebar_content_min_screen.x,
+        std::max(sidebar_content_min_screen.y, website_bookmarks_region_start.y));
+    g_vr_main_menu_bookmarks_scroll_max = ImVec2(
+        sidebar_content_max_screen.x,
+        std::min(sidebar_content_max_screen.y, website_bookmarks_region_end.y +
+                 ImGui::GetStyle().ItemSpacing.y));
+    g_vr_main_menu_bookmarks_scroll_area_valid = !website_bookmarks.empty() &&
+        g_vr_main_menu_bookmarks_scroll_max.y > g_vr_main_menu_bookmarks_scroll_min.y;
 
     ImGui::Spacing();
     ImGui::Separator();
@@ -6407,10 +6428,20 @@ bool ui_vr_browser_page_active(void)
     return g_vr_panel_page == VrPanelPage::Browser;
 }
 
+bool ui_vr_main_menu_bookmarks_scroll_area_contains(float x, float y)
+{
+
+    return g_vr_panel_page == VrPanelPage::MainMenu && g_vr_main_menu_bookmarks_scroll_area_valid &&
+        x >= g_vr_main_menu_bookmarks_scroll_min.x && x <= g_vr_main_menu_bookmarks_scroll_max.x &&
+        y >= g_vr_main_menu_bookmarks_scroll_min.y && y <= g_vr_main_menu_bookmarks_scroll_max.y;
+}
+
 void ui_vr_panel_draw(float width, float height)
 {
 
     g_drawing_vr_panel = true;
+    if (g_vr_panel_page != VrPanelPage::MainMenu)
+        g_vr_main_menu_bookmarks_scroll_area_valid = false;
     load_player_icons();
     browser_view_set_bookmark_icons(g_icons.bookmark_off, g_icons.bookmarked);
     browser_view_set_navigation_icons(g_icons.browser_back, g_icons.browser_forward,
@@ -6445,13 +6476,12 @@ void ui_vr_panel_draw(float width, float height)
         return;
     }
 
-    const float playback_bottom_padding = g_vr_panel_page == VrPanelPage::Closed
-        ? kVrPlaybackBottomPadding : 0.0f;
     const float bar_height = (manga_scene_renderer_has_scene() ? 184.0f : 142.0f) +
-        playback_bottom_padding;
+        kVrPlaybackBottomPadding;
     const float bar_width = std::min(width - 40.0f, 1500.0f);
     const float bar_x = (width - bar_width) * 0.5f;
-    const float bar_y = height - bar_height - 30.0f;
+    const float bar_bottom_margin = g_vr_panel_page == VrPanelPage::Closed ? 30.0f : 0.0f;
+    const float bar_y = height - bar_height - bar_bottom_margin;
 
     if (ui_vr_browser_page_active())
     {

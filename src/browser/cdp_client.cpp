@@ -3481,26 +3481,32 @@ bool cdp_client_dispatch_mouse_event(const char* type, double x, double y,
     }
 
     const std::string event_type(type);
+    const std::string button_name = button ? button : "none";
+    const bool track_drag_move = event_type == "mouseMoved" && (buttons & 1) != 0;
     ResponseCallback callback;
-    if (event_type == "mousePressed" || event_type == "mouseReleased")
+    if (event_type == "mousePressed" || event_type == "mouseReleased" ||
+        track_drag_move)
     {
 
-        callback = [event_type](const Json& response)
+        callback = [event_type, x, y, button_name, buttons](const Json& response)
         {
 
+            const std::uint64_t request_id = response.value("id", std::uint64_t{0});
             if (response.contains("error"))
             {
 
                 const std::string message = response.value("error", Json::object())
                     .value("message", "Unknown CDP input error");
-                app_log("cdp", "Input.dispatchMouseEvent %s rejected: %s",
-                        event_type.c_str(), message.c_str());
+                app_log("cdp", "Input.dispatchMouseEvent %s rejected id=%llu at %.1f, %.1f button=%s buttons=%d: %s",
+                        event_type.c_str(), static_cast<unsigned long long>(request_id),
+                        x, y, button_name.c_str(), buttons, message.c_str());
             }
             else
             {
 
-                app_log("cdp", "Input.dispatchMouseEvent %s acknowledged by Chrome",
-                        event_type.c_str());
+                app_log("cdp", "Input.dispatchMouseEvent %s acknowledged by Chrome id=%llu at %.1f, %.1f button=%s buttons=%d",
+                        event_type.c_str(), static_cast<unsigned long long>(request_id),
+                        x, y, button_name.c_str(), buttons);
             }
         };
     }

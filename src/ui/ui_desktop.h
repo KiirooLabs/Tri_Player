@@ -69,6 +69,7 @@ void ui_desktop_apply_scale(void);
 float ui_desktop_scale_value(float value);
 void ui_vr_panel_draw(float width, float height);
 bool ui_vr_browser_page_active(void);
+bool ui_vr_main_menu_bookmarks_scroll_area_contains(float x, float y);
 bool ui_vr_panel_consume_play_request(void);
 bool ui_vr_ar_color_sampling_active(void);
 void ui_vr_ar_color_sampling_record(const float rgb[3], float color_radius);
