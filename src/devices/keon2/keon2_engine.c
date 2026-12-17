@@ -45,6 +45,15 @@ static int        g_resync = 1;
 static long       g_next;
 static int        g_posd;
 
+static FunscriptAction *g_manual_act;
+static size_t g_manual_n, g_manual_capacity;
+static long g_manual_next;
+static int g_manual_posd;
+static double g_manual_stream_next;
+static LONGLONG g_manual_start_qpc, g_manual_last_action_qpc;
+static int g_manual_last_input_pos;
+static int g_manual_active, g_manual_fast_active, g_manual_fast_position;
+
 static volatile LONG g_last_pos = -1;
 static volatile LONG g_last_wire_pos = -1;
 static volatile LONG g_position_range = (100 << 8);
@@ -381,6 +390,223 @@ void keon2_move(int pos, int spd)
     SetEvent(g_evt);
 }
 
+static void manual_sequence_reset_locked(int initial_position, LONGLONG now_qpc)
+{
+
+    if (!g_manual_act)
+    {
+
+        g_manual_capacity = 16;
+        g_manual_act = (FunscriptAction *)malloc(g_manual_capacity * sizeof *g_manual_act);
+    }
+
+    if (!g_manual_act)
+    {
+
+        g_manual_capacity = 0;
+        g_manual_n = 0;
+        g_manual_next = 0;
+        return;
+    }
+
+    if (initial_position < 0) initial_position = 50;
+    if (initial_position > 100) initial_position = 100;
+
+    g_manual_act[0].at = 0;
+    g_manual_act[0].pos = initial_position;
+    g_manual_n = 1;
+    g_manual_next = 0;
+    g_manual_posd = 1;
+    g_manual_stream_next = 0.0;
+    g_manual_start_qpc = now_qpc;
+    g_manual_last_action_qpc = now_qpc - g_qpf.QuadPart / 25;
+    g_manual_last_input_pos = initial_position;
+}
+
+void keon2_manual_start(void)
+{
+
+    if (!g_cs_init || !g_thread || g_qpf.QuadPart <= 0) return;
+
+    const LONGLONG now = qpc();
+    EnterCriticalSection(&g_cs);
+
+    g_mb_valid = 0;
+    free(g_manual_act);
+    g_manual_act = NULL;
+    g_manual_capacity = 0;
+    g_manual_n = 0;
+    g_manual_active = 1;
+    g_manual_fast_active = 0;
+    g_manual_fast_position = -1;
+    g_clk_playing = 0;
+    g_clk_qpc = now;
+    g_resync = 1;
+    manual_sequence_reset_locked(last_pos_value(), now);
+
+    LeaveCriticalSection(&g_cs);
+    SetEvent(g_evt);
+}
+
+void keon2_manual_stop(void)
+{
+
+    if (!g_cs_init) return;
+
+    EnterCriticalSection(&g_cs);
+
+    g_manual_active = 0;
+    g_manual_fast_active = 0;
+    g_manual_fast_position = -1;
+    g_mb_valid = 0;
+    free(g_manual_act);
+    g_manual_act = NULL;
+    g_manual_n = 0;
+    g_manual_capacity = 0;
+    g_manual_next = 0;
+    g_manual_posd = 0;
+    g_manual_stream_next = 0.0;
+
+    LeaveCriticalSection(&g_cs);
+    if (g_evt) SetEvent(g_evt);
+}
+
+void keon2_manual_set_position(int position)
+{
+
+    if (position < 0) position = 0;
+    if (position > 100) position = 100;
+    if (!g_cs_init || !keon2_is_enabled()) return;
+
+    const LONGLONG now = qpc();
+    EnterCriticalSection(&g_cs);
+
+    if (!g_manual_active)
+    {
+
+        LeaveCriticalSection(&g_cs);
+        return;
+    }
+
+    if (g_manual_fast_active)
+    {
+
+        if (abs(position - g_manual_fast_position) <= 4)
+        {
+
+            g_manual_last_input_pos = position;
+            LeaveCriticalSection(&g_cs);
+            return;
+        }
+
+        g_mb_valid = 0;
+        g_manual_fast_active = 0;
+        int current_position = last_pos_value();
+        if (current_position < 0) current_position = g_manual_fast_position;
+        manual_sequence_reset_locked(current_position, now);
+    }
+
+    if (!g_manual_act || !g_manual_n)
+    {
+
+        manual_sequence_reset_locked(last_pos_value(), now);
+    }
+
+    if (position == g_manual_last_input_pos || !g_manual_act || !g_manual_n)
+    {
+
+        LeaveCriticalSection(&g_cs);
+        return;
+    }
+
+    const double elapsed_since_action = (double)(now - g_manual_last_action_qpc) *
+        1000.0 / (double)g_qpf.QuadPart;
+    if (elapsed_since_action < 40.0)
+    {
+
+        LeaveCriticalSection(&g_cs);
+        return;
+    }
+
+    if (g_manual_next > 0)
+    {
+
+        const size_t discard = (size_t)g_manual_next;
+        const size_t remaining = g_manual_n - discard;
+        memmove(g_manual_act, g_manual_act + discard,
+                remaining * sizeof *g_manual_act);
+        g_manual_n = remaining;
+        g_manual_next = 0;
+    }
+
+    if (g_manual_n == g_manual_capacity)
+    {
+
+        size_t next_capacity = g_manual_capacity ? g_manual_capacity * 2 : 16;
+        FunscriptAction *next_actions = (FunscriptAction *)realloc(
+            g_manual_act, next_capacity * sizeof *next_actions);
+        if (!next_actions)
+        {
+
+            LeaveCriticalSection(&g_cs);
+            return;
+        }
+        g_manual_act = next_actions;
+        g_manual_capacity = next_capacity;
+    }
+
+    const double elapsed_ms = (double)(now - g_manual_start_qpc) *
+        1000.0 / (double)g_qpf.QuadPart;
+    uint64_t action_time = (uint64_t)(elapsed_ms + 100.0);
+    if (action_time > UINT32_MAX) action_time = UINT32_MAX;
+    if (action_time <= g_manual_act[g_manual_n - 1].at)
+    {
+
+        action_time = (uint64_t)g_manual_act[g_manual_n - 1].at + 1;
+    }
+    if (action_time > UINT32_MAX) action_time = UINT32_MAX;
+
+    g_manual_act[g_manual_n].at = (uint32_t)action_time;
+    g_manual_act[g_manual_n].pos = position;
+    g_manual_n++;
+    g_manual_last_input_pos = position;
+    g_manual_last_action_qpc = now;
+
+    LeaveCriticalSection(&g_cs);
+    SetEvent(g_evt);
+}
+
+void keon2_manual_move_fast(int position)
+{
+
+    if (position < 0) position = 0;
+    if (position > 100) position = 100;
+    if (!g_cs_init || !g_thread || !keon2_is_enabled()) return;
+
+    EnterCriticalSection(&g_cs);
+
+    if (!g_manual_active)
+    {
+
+        LeaveCriticalSection(&g_cs);
+        return;
+    }
+
+    g_manual_fast_active = 1;
+    g_manual_fast_position = position;
+    g_manual_last_input_pos = position;
+    g_manual_n = 0;
+    g_manual_next = 0;
+    g_manual_posd = 0;
+    g_manual_stream_next = 0.0;
+    g_mb_valid = 1;
+    g_mb_pos = position;
+    g_mb_spd = 99;
+
+    LeaveCriticalSection(&g_cs);
+    SetEvent(g_evt);
+}
+
 int keon2_get_last_position(void) 
 {
 
@@ -471,102 +697,161 @@ void keon2_clock(int64_t media_ms, int playing)
 
 static double g_stream_next;
 
-static void script_tick(void) 
+static void schedule_actions_tick(const FunscriptAction *actions, size_t count,
+                                  double t, long *next, int *positioned,
+                                  double *stream_next, int *do_send,
+                                  int *position, int *speed)
 {
 
-    int do_send = 0, pos = 0, spd = 0;
+    if (!actions || count < 2) return;
+
+    if (!*positioned)
+    {
+
+        if (t < (double)actions[0].at)
+        {
+
+            double dt = (double)actions[0].at - t;
+            if (dt < 300.0) dt = 300.0;
+            if (dt > 3000.0) dt = 3000.0;
+
+            int last_pos = last_pos_value();
+            int dist = last_pos < 0 ? 50 : keon2_position_distance(actions[0].pos, last_pos);
+            *position = actions[0].pos;
+            *speed = keon2_speed_byte(dist, (uint32_t)dt);
+            *do_send = 1;
+        }
+
+        *positioned = 1;
+    }
+
+    while (!*do_send && *next + 1 < (long)count)
+    {
+
+        long k = *next;
+        double a0 = (double)actions[k].at;
+        double a1 = (double)actions[k + 1].at;
+        double duration = a1 - a0;
+        int p0 = actions[k].pos;
+        int p1 = actions[k + 1].pos;
+        int distance = keon2_position_distance(p1, p0);
+
+        if (a1 <= t)
+        {
+
+            *next += 1;
+            continue;
+        }
+
+        if (too_slow(distance, duration))
+        {
+
+            double lead = onset_ms(12);
+            if (t < a0 - lead) break;
+            if (t >= a1 - lead)
+            {
+
+                *next += 1;
+                continue;
+            }
+
+            if (t >= *stream_next)
+            {
+
+                double target_time = t + lead + STREAM_MS;
+                if (target_time < a0) target_time = a0;
+                if (target_time > a1) target_time = a1;
+
+                int target = (int)((double)p0 + (double)(p1 - p0) *
+                    (target_time - a0) / duration + 0.5);
+                *stream_next = t + STREAM_MS;
+
+                if (target != last_pos_value())
+                {
+
+                    *position = target;
+                    *speed = 12;
+                    *do_send = 1;
+                }
+            }
+
+            break;
+        }
+
+        int command_speed = keon2_speed_byte(distance, (uint32_t)duration);
+        double lead = onset_ms(command_speed);
+        if (t < a0 - lead) break;
+
+        int last_pos = last_pos_value();
+        if (t > a0 - lead + 15.0 && last_pos >= 0)
+        {
+
+            double remaining = a1 - (t + lead);
+            if (remaining < 1.0) remaining = 1.0;
+            command_speed = keon2_speed_byte(
+                keon2_position_distance(p1, last_pos), (uint32_t)remaining);
+        }
+
+        *position = p1;
+        *speed = command_speed;
+        *do_send = 1;
+        *next += 1;
+    }
+}
+
+static void script_tick(void)
+{
+
+    int do_send = 0, pos = 0, speed = 0;
 
     EnterCriticalSection(&g_cs);
 
-    if (keon2_is_enabled() && g_n >= 2 && g_clk_playing)
+    if (!g_manual_active && keon2_is_enabled() && g_n >= 2 && g_clk_playing)
     {
 
-        double t = (double)g_clk_media + (double)(qpc() - g_clk_qpc) * 1000.0 / (double)g_qpf.QuadPart + (double)g_lead_ms;
-        
-        if (g_resync) 
+        double t = (double)g_clk_media +
+            (double)(qpc() - g_clk_qpc) * 1000.0 / (double)g_qpf.QuadPart +
+            (double)g_lead_ms;
+
+        if (g_resync)
         {
 
             long k = 0;
-
             while (k + 1 < (long)g_n && (double)g_act[k + 1].at <= t) k++;
-
-            g_next = k; g_posd = (t >= (double)g_act[0].at); g_stream_next = 0; g_resync = 0;
-        }
-        
-        if (!g_posd) 
-        {        
-
-            if (t < (double)g_act[0].at) 
-            {
-
-                double dt = (double)g_act[0].at - t;
-
-                if (dt < 300) dt = 300;
-                if (dt > 3000) dt = 3000;
-
-                int last_pos = last_pos_value();
-                int dist = last_pos < 0 ? 50 : keon2_position_distance(g_act[0].pos, last_pos);
-
-                pos = g_act[0].pos; spd = keon2_speed_byte(dist, (uint32_t)dt); do_send = 1;
-            }
-
-            g_posd = 1;
+            g_next = k;
+            g_posd = t >= (double)g_act[0].at;
+            g_stream_next = 0.0;
+            g_resync = 0;
         }
 
-        while (!do_send && g_next + 1 < (long)g_n) 
-        {
-
-            long k = g_next;
-            double a0 = (double)g_act[k].at, a1 = (double)g_act[k + 1].at, D = a1 - a0;
-            int p0 = g_act[k].pos, p1 = g_act[k + 1].pos, dist = keon2_position_distance(p1, p0);
-
-            if (a1 <= t) { g_next++; continue; }
-
-            if (too_slow(dist, D)) 
-            {
-
-                double L = onset_ms(12);
-
-                if (t < a0 - L) break;
-                if (t >= a1 - L) { g_next++; continue; }
-
-                if (t >= g_stream_next) 
-                {
-
-                    double tt = t + L + STREAM_MS;
-
-                    if (tt < a0) tt = a0;
-                    if (tt > a1) tt = a1;
-
-                    int target = (int)((double)p0 + (double)(p1 - p0) * (tt - a0) / D + 0.5);
-                    g_stream_next = t + STREAM_MS;
-
-                    if (target != last_pos_value()) { pos = target; spd = 12; do_send = 1; }
-                }
-
-                break;
-            }
-
-            int b = keon2_speed_byte(dist, (uint32_t)D);
-            double L = onset_ms(b);
-            if (t < a0 - L) break;
-
-            int last_pos = last_pos_value();
-            if (t > a0 - L + 15.0 && last_pos >= 0) 
-            {
-
-                double remaining = a1 - (t + L);
-                if (remaining < 1) remaining = 1;
-
-                b = keon2_speed_byte(keon2_position_distance(p1, last_pos), (uint32_t)remaining);
-            }
-
-            pos = p1; spd = b; do_send = 1; g_next++;
-        }
+        schedule_actions_tick(g_act, g_n, t, &g_next, &g_posd,
+                              &g_stream_next, &do_send, &pos, &speed);
     }
 
     LeaveCriticalSection(&g_cs);
-    if (do_send) tx(pos, spd, 0, 1);
+    if (do_send) tx(pos, speed, 0, 1);
+}
+
+static void manual_tick(void)
+{
+
+    int do_send = 0, pos = 0, speed = 0;
+
+    EnterCriticalSection(&g_cs);
+
+    if (g_manual_active && !g_manual_fast_active && keon2_is_enabled() &&
+        g_manual_n >= 2 && g_qpf.QuadPart > 0)
+    {
+
+        const double t = (double)(qpc() - g_manual_start_qpc) *
+            1000.0 / (double)g_qpf.QuadPart;
+        schedule_actions_tick(g_manual_act, g_manual_n, t,
+                              &g_manual_next, &g_manual_posd,
+                              &g_manual_stream_next, &do_send, &pos, &speed);
+    }
+
+    LeaveCriticalSection(&g_cs);
+    if (do_send) tx(pos, speed, 0, 1);
 }
 
 static void hex_of(const uint8_t *d, size_t n, char *o, size_t on) 
@@ -738,6 +1023,7 @@ static DWORD WINAPI worker(LPVOID arg)
             if (g_halt_done_evt) SetEvent(g_halt_done_evt);
         }
 
+        manual_tick();
         script_tick();
         
         if (ble_is_connected() && GetTickCount() - g_last_battery_poll >= 10000)

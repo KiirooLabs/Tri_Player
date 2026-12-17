@@ -19,6 +19,9 @@
 #endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <objbase.h>
+#include <wincodec.h>
+#include <wrl/client.h>
 #include <unknwn.h>
 #include <GL/gl.h>
 
@@ -32,6 +35,7 @@
 
 #include "media/vr_preview.h"
 #include "media/manga_scene_renderer.h"
+#include "media/vr_controller_models.h"
 #include "core/log.h"
 
 #include <algorithm>
@@ -41,8 +45,12 @@
 #include <cstdio>
 #include <cstring>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
+#include <nlohmann/json.hpp>
 
 #ifndef GL_MAJOR_VERSION
 #define GL_MAJOR_VERSION 0x821B
@@ -71,6 +79,18 @@
 #ifndef GL_COLOR_ATTACHMENT0
 #define GL_COLOR_ATTACHMENT0 0x8CE0
 #endif
+#ifndef GL_RENDERBUFFER
+#define GL_RENDERBUFFER 0x8D41
+#endif
+#ifndef GL_DEPTH_ATTACHMENT
+#define GL_DEPTH_ATTACHMENT 0x8D00
+#endif
+#ifndef GL_DEPTH_COMPONENT24
+#define GL_DEPTH_COMPONENT24 0x81A6
+#endif
+#ifndef GL_CLAMP_TO_EDGE
+#define GL_CLAMP_TO_EDGE 0x812F
+#endif
 #ifndef GL_BGRA
 #define GL_BGRA 0x80E1
 #endif
@@ -95,6 +115,24 @@
 #ifndef GL_QUERY_RESULT_AVAILABLE
 #define GL_QUERY_RESULT_AVAILABLE 0x8867
 #endif
+#ifndef GL_CURRENT_PROGRAM
+#define GL_CURRENT_PROGRAM 0x8B8D
+#endif
+#ifndef GL_ACTIVE_TEXTURE
+#define GL_ACTIVE_TEXTURE 0x84E0
+#endif
+#ifndef GL_TEXTURE0
+#define GL_TEXTURE0 0x84C0
+#endif
+#ifndef GL_MAX_TEXTURE_SIZE
+#define GL_MAX_TEXTURE_SIZE 0x0D33
+#endif
+#ifndef GL_UNPACK_ALIGNMENT
+#define GL_UNPACK_ALIGNMENT 0x0CF5
+#endif
+#ifndef GL_REPEAT
+#define GL_REPEAT 0x2901
+#endif
 
 namespace
 {
@@ -107,22 +145,36 @@ namespace
         using BindFramebuffer = void(APIENTRY*)(GLenum, GLuint);
         using FramebufferTexture2D = void(APIENTRY*)(GLenum, GLenum, GLenum, GLuint, GLint);
         using CheckFramebufferStatus = GLenum(APIENTRY*)(GLenum);
+        using GenRenderbuffers = void(APIENTRY*)(GLsizei, GLuint*);
+        using DeleteRenderbuffers = void(APIENTRY*)(GLsizei, const GLuint*);
+        using BindRenderbuffer = void(APIENTRY*)(GLenum, GLuint);
+        using RenderbufferStorage = void(APIENTRY*)(GLenum, GLenum, GLsizei, GLsizei);
+        using FramebufferRenderbuffer = void(APIENTRY*)(GLenum, GLenum, GLenum, GLuint);
         using GenQueries = void(APIENTRY*)(GLsizei, GLuint*);
         using DeleteQueries = void(APIENTRY*)(GLsizei, const GLuint*);
         using BeginQuery = void(APIENTRY*)(GLenum, GLuint);
         using EndQuery = void(APIENTRY*)(GLenum);
         using GetQueryObjectuiv = void(APIENTRY*)(GLuint, GLenum, GLuint*);
+        using UseProgram = void(APIENTRY*)(GLuint);
+        using ActiveTexture = void(APIENTRY*)(GLenum);
 
         GenFramebuffers gen_framebuffers = nullptr;
         DeleteFramebuffers delete_framebuffers = nullptr;
         BindFramebuffer bind_framebuffer = nullptr;
         FramebufferTexture2D framebuffer_texture_2d = nullptr;
         CheckFramebufferStatus check_framebuffer_status = nullptr;
+        GenRenderbuffers gen_renderbuffers = nullptr;
+        DeleteRenderbuffers delete_renderbuffers = nullptr;
+        BindRenderbuffer bind_renderbuffer = nullptr;
+        RenderbufferStorage renderbuffer_storage = nullptr;
+        FramebufferRenderbuffer framebuffer_renderbuffer = nullptr;
         GenQueries gen_queries = nullptr;
         DeleteQueries delete_queries = nullptr;
         BeginQuery begin_query = nullptr;
         EndQuery end_query = nullptr;
         GetQueryObjectuiv get_query_object_uiv = nullptr;
+        UseProgram use_program = nullptr;
+        ActiveTexture active_texture = nullptr;
     };
 
     struct EyeSwapchain
@@ -131,6 +183,8 @@ namespace
         XrSwapchain handle = XR_NULL_HANDLE;
         int width = 0;
         int height = 0;
+        uint32_t acquired_image_index = 0;
+        uint32_t last_released_image_index = 0;
         std::vector<XrSwapchainImageOpenGLKHR> images;
     };
 
@@ -153,13 +207,27 @@ namespace
     bool g_alpha_blend_enabled = false;
 
     std::array<EyeSwapchain, 2> g_eyes;
+    std::array<GLuint, 2> g_controller_depth_buffers = {};
     std::array<XrViewConfigurationView, 2> g_view_configs;
     GlFunctions g_gl;
     GLuint g_framebuffer = 0;
+    bool g_controller_depth_ready = false;
     int64_t g_color_format = 0;
 
     EyeSwapchain g_panel;
     EyeSwapchain g_keyboard;
+    GLuint g_panel_projection_texture = 0;
+    GLuint g_keyboard_projection_texture = 0;
+    int g_panel_projection_texture_width = 0;
+    int g_panel_projection_texture_height = 0;
+    int g_keyboard_projection_texture_width = 0;
+    int g_keyboard_projection_texture_height = 0;
+    bool g_panel_projection_texture_valid = false;
+    bool g_keyboard_projection_texture_valid = false;
+    GLuint g_steamvr_background_texture = 0;
+    int g_steamvr_background_width = 0;
+    int g_steamvr_background_height = 0;
+    bool g_steamvr_background_load_attempted = false;
 
     bool g_panel_acquired = false;
     bool g_panel_has_image = false;
@@ -174,6 +242,9 @@ namespace
     XrExtent2Df g_panel_size = {1.70f, 1.0625f};
     XrPosef g_keyboard_pose = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, -0.25f, -1.42f}};
     XrExtent2Df g_keyboard_size = {1.70f, 0.6375f};
+    bool g_manual_control_scene_active = false;
+    bool g_manual_cylinder_visible = false;
+    XrPosef g_manual_cylinder_pose = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
     GLint g_keyboard_prev_read_fb = 0;
     GLint g_keyboard_prev_draw_fb = 0;
     GLint g_keyboard_prev_viewport[4] = {0, 0, 0, 0};
@@ -204,7 +275,9 @@ namespace
 
     XrActionSet g_controller_action_set = XR_NULL_HANDLE;
     XrAction g_aim_action = XR_NULL_HANDLE;
+    XrAction g_grip_pose_action = XR_NULL_HANDLE;
     XrAction g_trigger_action = XR_NULL_HANDLE;
+    XrAction g_trigger_touch_action = XR_NULL_HANDLE;
     XrAction g_select_action = XR_NULL_HANDLE;
     XrAction g_thumbstick_x_action = XR_NULL_HANDLE;
     XrAction g_thumbstick_y_action = XR_NULL_HANDLE;
@@ -212,25 +285,33 @@ namespace
     XrAction g_toggle_left_action = XR_NULL_HANDLE;
     XrAction g_toggle_right_action = XR_NULL_HANDLE;
     XrAction g_pause_action = XR_NULL_HANDLE;
+    XrAction g_manual_toggle_action = XR_NULL_HANDLE;
+    XrAction g_grip_action = XR_NULL_HANDLE;
 
     std::array<XrPath, 2> g_hand_paths = {XR_NULL_PATH, XR_NULL_PATH};
     std::array<XrSpace, 2> g_aim_spaces = {XR_NULL_HANDLE, XR_NULL_HANDLE};
+    std::array<XrSpace, 2> g_grip_spaces = {XR_NULL_HANDLE, XR_NULL_HANDLE};
     std::array<XrPath, 2> g_last_interaction_profiles = {XR_NULL_PATH, XR_NULL_PATH};
     VrSessionInputState g_controller_input = {};
 
     bool g_controller_actions_ready = false;
+    bool g_controller_actions_synced = false;
+    int g_manual_control_hand = -1;
     bool g_frame_profile_enabled = false;
     bool g_generic_controller_enabled = false;
     bool g_previous_toggle_left = false;
     bool g_previous_toggle_right = false;
     bool g_previous_pause = false;
     std::array<bool, 2> g_previous_trigger_down = {false, false};
+    std::array<bool, 2> g_previous_grip_down = {false, false};
     std::array<bool, 2> g_previous_thumbstick_click = {false, false};
     bool g_panel_toggle_pending = false;
     bool g_pause_pending = false;
     bool g_zoom_reset_pending = false;
 
     std::chrono::steady_clock::time_point g_last_input_log = {};
+    std::array<std::chrono::steady_clock::time_point, 2> g_last_pointer_contact = {};
+    std::array<bool, 2> g_last_pointer_ray_active = {false, false};
 
     constexpr size_t kGpuTimingSlotCount = 8;
     struct TimingStats
@@ -329,8 +410,15 @@ namespace
         g_gl.bind_framebuffer = load_gl_function<GlFunctions::BindFramebuffer>("glBindFramebuffer");
         g_gl.framebuffer_texture_2d = load_gl_function<GlFunctions::FramebufferTexture2D>("glFramebufferTexture2D");
         g_gl.check_framebuffer_status = load_gl_function<GlFunctions::CheckFramebufferStatus>("glCheckFramebufferStatus");
+        g_gl.gen_renderbuffers = load_gl_function<GlFunctions::GenRenderbuffers>("glGenRenderbuffers");
+        g_gl.delete_renderbuffers = load_gl_function<GlFunctions::DeleteRenderbuffers>("glDeleteRenderbuffers");
+        g_gl.bind_renderbuffer = load_gl_function<GlFunctions::BindRenderbuffer>("glBindRenderbuffer");
+        g_gl.renderbuffer_storage = load_gl_function<GlFunctions::RenderbufferStorage>("glRenderbufferStorage");
+        g_gl.framebuffer_renderbuffer = load_gl_function<GlFunctions::FramebufferRenderbuffer>("glFramebufferRenderbuffer");
+        g_gl.use_program = load_gl_function<GlFunctions::UseProgram>("glUseProgram");
+        g_gl.active_texture = load_gl_function<GlFunctions::ActiveTexture>("glActiveTexture");
         return g_gl.gen_framebuffers && g_gl.delete_framebuffers && g_gl.bind_framebuffer &&
-            g_gl.framebuffer_texture_2d && g_gl.check_framebuffer_status;
+            g_gl.framebuffer_texture_2d && g_gl.check_framebuffer_status && g_gl.use_program;
     }
 
     bool initialize_gpu_timing(void)
@@ -566,7 +654,33 @@ namespace
     void destroy_resources(void)
     {
 
+        vr_controller_models_shutdown();
         destroy_gpu_timing();
+        const GLuint projection_textures[] = {
+            g_panel_projection_texture,
+            g_keyboard_projection_texture,
+            g_steamvr_background_texture
+        };
+        glDeleteTextures(3, projection_textures);
+        g_panel_projection_texture = 0;
+        g_keyboard_projection_texture = 0;
+        g_panel_projection_texture_width = 0;
+        g_panel_projection_texture_height = 0;
+        g_keyboard_projection_texture_width = 0;
+        g_keyboard_projection_texture_height = 0;
+        g_steamvr_background_texture = 0;
+        g_steamvr_background_width = 0;
+        g_steamvr_background_height = 0;
+        g_steamvr_background_load_attempted = false;
+        g_panel_projection_texture_valid = false;
+        g_keyboard_projection_texture_valid = false;
+        if (g_gl.delete_renderbuffers)
+        {
+            g_gl.delete_renderbuffers(static_cast<GLsizei>(g_controller_depth_buffers.size()),
+                                      g_controller_depth_buffers.data());
+        }
+        g_controller_depth_buffers = {};
+        g_controller_depth_ready = false;
         if (g_framebuffer && g_gl.delete_framebuffers)
         {
 
@@ -599,7 +713,6 @@ namespace
 
             xrDestroySwapchain(g_keyboard.handle);
         }
-
         g_panel = EyeSwapchain();
         g_keyboard = EyeSwapchain();
         g_panel_acquired = false;
@@ -610,6 +723,9 @@ namespace
         g_keyboard_has_image = false;
         g_keyboard_visible = false;
         g_keyboard_texture_dimensions_logged = false;
+        g_manual_control_scene_active = false;
+        g_manual_cylinder_visible = false;
+        g_manual_cylinder_pose = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
         g_color_format = 0;
 
         for (XrSpace& aim_space : g_aim_spaces)
@@ -622,6 +738,16 @@ namespace
                 aim_space = XR_NULL_HANDLE;
             }
         }
+        for (XrSpace& grip_space : g_grip_spaces)
+        {
+
+            if (grip_space != XR_NULL_HANDLE)
+            {
+
+                xrDestroySpace(grip_space);
+                grip_space = XR_NULL_HANDLE;
+            }
+        }
         if (g_controller_action_set != XR_NULL_HANDLE)
         {
 
@@ -630,7 +756,9 @@ namespace
         }
 
         g_aim_action = XR_NULL_HANDLE;
+        g_grip_pose_action = XR_NULL_HANDLE;
         g_trigger_action = XR_NULL_HANDLE;
+        g_trigger_touch_action = XR_NULL_HANDLE;
         g_select_action = XR_NULL_HANDLE;
         g_thumbstick_x_action = XR_NULL_HANDLE;
         g_thumbstick_y_action = XR_NULL_HANDLE;
@@ -638,13 +766,22 @@ namespace
         g_toggle_left_action = XR_NULL_HANDLE;
         g_toggle_right_action = XR_NULL_HANDLE;
         g_pause_action = XR_NULL_HANDLE;
+        g_manual_toggle_action = XR_NULL_HANDLE;
+        g_grip_action = XR_NULL_HANDLE;
         g_hand_paths = {XR_NULL_PATH, XR_NULL_PATH};
+        g_aim_spaces = {XR_NULL_HANDLE, XR_NULL_HANDLE};
+        g_grip_spaces = {XR_NULL_HANDLE, XR_NULL_HANDLE};
         g_last_interaction_profiles = {XR_NULL_PATH, XR_NULL_PATH};
         g_controller_input = {};
+        g_last_pointer_contact = {};
+        g_last_pointer_ray_active = {false, false};
         g_previous_trigger_down = {false, false};
+        g_previous_grip_down = {false, false};
         g_previous_thumbstick_click = {false, false};
         g_zoom_reset_pending = false;
         g_controller_actions_ready = false;
+        g_controller_actions_synced = false;
+        g_manual_control_hand = -1;
         g_frame_profile_enabled = false;
         g_generic_controller_enabled = false;
         g_previous_toggle_left = false;
@@ -786,8 +923,12 @@ namespace
             std::vector<XrActionSuggestedBinding> frame;
             add_binding(frame, g_aim_action, "/user/hand/left/input/aim/pose");
             add_binding(frame, g_aim_action, "/user/hand/right/input/aim/pose");
+            add_binding(frame, g_grip_pose_action, "/user/hand/left/input/grip/pose");
+            add_binding(frame, g_grip_pose_action, "/user/hand/right/input/grip/pose");
             add_binding(frame, g_trigger_action, "/user/hand/left/input/trigger/value");
             add_binding(frame, g_trigger_action, "/user/hand/right/input/trigger/value");
+            add_binding(frame, g_trigger_touch_action, "/user/hand/left/input/trigger/touch");
+            add_binding(frame, g_trigger_touch_action, "/user/hand/right/input/trigger/touch");
             add_binding(frame, g_select_action, "/user/hand/left/input/trigger/click");
             add_binding(frame, g_select_action, "/user/hand/right/input/trigger/click");
             add_binding(frame, g_thumbstick_x_action, "/user/hand/left/input/thumbstick/x");
@@ -799,13 +940,39 @@ namespace
             add_binding(frame, g_toggle_left_action, "/user/hand/left/input/dpad_right/click");
             add_binding(frame, g_toggle_right_action, "/user/hand/right/input/b/click");
             add_binding(frame, g_pause_action, "/user/hand/left/input/dpad_down/click");
-            add_binding(frame, g_pause_action, "/user/hand/right/input/a/click");
+            add_binding(frame, g_manual_toggle_action, "/user/hand/left/input/dpad_left/click");
+            add_binding(frame, g_manual_toggle_action, "/user/hand/right/input/x/click");
+            add_binding(frame, g_grip_action, "/user/hand/left/input/squeeze/value");
+            add_binding(frame, g_grip_action, "/user/hand/right/input/squeeze/value");
             suggest_bindings("/interaction_profiles/valve/frame_controller_valve", frame, "Steam Frame");
         }
+
+        std::vector<XrActionSuggestedBinding> index;
+        add_binding(index, g_aim_action, "/user/hand/left/input/aim/pose");
+        add_binding(index, g_aim_action, "/user/hand/right/input/aim/pose");
+        add_binding(index, g_grip_pose_action, "/user/hand/left/input/grip/pose");
+        add_binding(index, g_grip_pose_action, "/user/hand/right/input/grip/pose");
+        add_binding(index, g_trigger_action, "/user/hand/left/input/trigger/value");
+        add_binding(index, g_trigger_action, "/user/hand/right/input/trigger/value");
+        add_binding(index, g_trigger_touch_action, "/user/hand/left/input/trigger/touch");
+        add_binding(index, g_trigger_touch_action, "/user/hand/right/input/trigger/touch");
+        add_binding(index, g_select_action, "/user/hand/left/input/trigger/click");
+        add_binding(index, g_select_action, "/user/hand/right/input/trigger/click");
+        add_binding(index, g_thumbstick_x_action, "/user/hand/left/input/thumbstick/x");
+        add_binding(index, g_thumbstick_x_action, "/user/hand/right/input/thumbstick/x");
+        add_binding(index, g_thumbstick_y_action, "/user/hand/left/input/thumbstick/y");
+        add_binding(index, g_thumbstick_y_action, "/user/hand/right/input/thumbstick/y");
+        add_binding(index, g_thumbstick_click_action, "/user/hand/left/input/thumbstick/click");
+        add_binding(index, g_thumbstick_click_action, "/user/hand/right/input/thumbstick/click");
+        add_binding(index, g_grip_action, "/user/hand/left/input/squeeze/value");
+        add_binding(index, g_grip_action, "/user/hand/right/input/squeeze/value");
+        suggest_bindings("/interaction_profiles/valve/index_controller", index, "Valve Index Controller");
 
         std::vector<XrActionSuggestedBinding> oculus;
         add_binding(oculus, g_aim_action, "/user/hand/left/input/aim/pose");
         add_binding(oculus, g_aim_action, "/user/hand/right/input/aim/pose");
+        add_binding(oculus, g_grip_pose_action, "/user/hand/left/input/grip/pose");
+        add_binding(oculus, g_grip_pose_action, "/user/hand/right/input/grip/pose");
         add_binding(oculus, g_trigger_action, "/user/hand/left/input/trigger/value");
         add_binding(oculus, g_trigger_action, "/user/hand/right/input/trigger/value");
         add_binding(oculus, g_select_action, "/user/hand/left/input/trigger/click");
@@ -818,8 +985,11 @@ namespace
         add_binding(oculus, g_thumbstick_click_action, "/user/hand/right/input/thumbstick/click");
         add_binding(oculus, g_toggle_left_action, "/user/hand/left/input/y/click");
         add_binding(oculus, g_toggle_right_action, "/user/hand/right/input/b/click");
-        add_binding(oculus, g_pause_action, "/user/hand/left/input/x/click");
-        add_binding(oculus, g_pause_action, "/user/hand/right/input/a/click");
+        add_binding(oculus, g_pause_action, "/user/hand/left/input/menu/click");
+        add_binding(oculus, g_manual_toggle_action, "/user/hand/left/input/x/click");
+        add_binding(oculus, g_manual_toggle_action, "/user/hand/right/input/a/click");
+        add_binding(oculus, g_grip_action, "/user/hand/left/input/squeeze/value");
+        add_binding(oculus, g_grip_action, "/user/hand/right/input/squeeze/value");
         suggest_bindings("/interaction_profiles/oculus/touch_controller", oculus, "Oculus Touch compatibility");
 
         if (g_generic_controller_enabled)
@@ -828,6 +998,8 @@ namespace
             std::vector<XrActionSuggestedBinding> generic;
             add_binding(generic, g_aim_action, "/user/hand/left/input/aim/pose");
             add_binding(generic, g_aim_action, "/user/hand/right/input/aim/pose");
+            add_binding(generic, g_grip_pose_action, "/user/hand/left/input/grip/pose");
+            add_binding(generic, g_grip_pose_action, "/user/hand/right/input/grip/pose");
             add_binding(generic, g_trigger_action, "/user/hand/left/input/trigger/value");
             add_binding(generic, g_trigger_action, "/user/hand/right/input/trigger/value");
             add_binding(generic, g_thumbstick_x_action, "/user/hand/left/input/thumbstick/x");
@@ -838,6 +1010,10 @@ namespace
             add_binding(generic, g_thumbstick_click_action, "/user/hand/right/input/thumbstick/click");
             add_binding(generic, g_toggle_left_action, "/user/hand/left/input/secondary/click");
             add_binding(generic, g_toggle_right_action, "/user/hand/right/input/secondary/click");
+            add_binding(generic, g_manual_toggle_action, "/user/hand/left/input/primary/click");
+            add_binding(generic, g_manual_toggle_action, "/user/hand/right/input/primary/click");
+            add_binding(generic, g_grip_action, "/user/hand/left/input/squeeze/value");
+            add_binding(generic, g_grip_action, "/user/hand/right/input/squeeze/value");
             suggest_bindings("/interaction_profiles/khr/generic_controller", generic, "Khronos Generic Controller");
         }
 
@@ -873,8 +1049,12 @@ namespace
         const XrPath hand_paths[] = {g_hand_paths[0], g_hand_paths[1]};
         if (!create_action("aim_pose", "Controller Aim Pose", XR_ACTION_TYPE_POSE_INPUT,
                         hand_paths, 2, &g_aim_action) ||
+            !create_action("grip_pose", "Controller Grip Pose", XR_ACTION_TYPE_POSE_INPUT,
+                        hand_paths, 2, &g_grip_pose_action) ||
             !create_action("trigger_value", "Controller Trigger Value", XR_ACTION_TYPE_FLOAT_INPUT,
                         hand_paths, 2, &g_trigger_action) ||
+            !create_action("trigger_touch", "Controller Trigger Touch", XR_ACTION_TYPE_BOOLEAN_INPUT,
+                        hand_paths, 2, &g_trigger_touch_action) ||
             !create_action("select_click", "Controller Select Click", XR_ACTION_TYPE_BOOLEAN_INPUT,
                         hand_paths, 2, &g_select_action) ||
             !create_action("thumbstick_x", "Thumbstick Horizontal", XR_ACTION_TYPE_FLOAT_INPUT,
@@ -888,7 +1068,11 @@ namespace
             !create_action("toggle_right", "Toggle VR Panel Right", XR_ACTION_TYPE_BOOLEAN_INPUT,
                         hand_paths, 2, &g_toggle_right_action) ||
             !create_action("toggle_pause_video", "Toggle Video Playback", XR_ACTION_TYPE_BOOLEAN_INPUT,
-                        hand_paths, 2, &g_pause_action))
+                        hand_paths, 2, &g_pause_action) ||
+            !create_action("manual_control_toggle", "Select Manual VR Control", XR_ACTION_TYPE_BOOLEAN_INPUT,
+                        hand_paths, 2, &g_manual_toggle_action) ||
+            !create_action("manual_control_grip", "Manual VR Control Grip", XR_ACTION_TYPE_FLOAT_INPUT,
+                        hand_paths, 2, &g_grip_action))
         {
 
             return false;
@@ -907,6 +1091,14 @@ namespace
 
                 return false;
             }
+
+            space_info.action = g_grip_pose_action;
+            if (!xr_ok(xrCreateActionSpace(g_session, &space_info, &g_grip_spaces[hand]),
+                    hand == 0 ? "xrCreateActionSpace(left grip)" : "xrCreateActionSpace(right grip)"))
+            {
+
+                return false;
+            }
         }
 
         suggest_controller_bindings();
@@ -921,7 +1113,7 @@ namespace
         }
 
         g_controller_actions_ready = true;
-        app_log("openxr", "Controller actions ready: aim pose, trigger click, thumbstick X/Y/click, left d-pad-right/right B panel toggles, left d-pad-down/right A playback toggle");
+        app_log("openxr", "Controller actions ready: aim and grip poses, trigger value/touch, thumbstick, buttons, squeeze grip, panel toggles, and playback pause");
         return true;
     }
 
@@ -977,6 +1169,33 @@ namespace
         }
     }
 
+    bool controller_pointer_active(const VrControllerInputState& input, size_t hand)
+    {
+
+        const auto now = std::chrono::steady_clock::now();
+        const bool touch_contact = input.trigger_touch_active && input.trigger_touched;
+        const bool trigger_pressed = input.trigger_down || input.trigger_value >= 0.05f;
+        constexpr auto kPointerContactGrace = std::chrono::milliseconds(850);
+        if (touch_contact || trigger_pressed)
+        {
+            g_last_pointer_contact[hand] = now;
+        }
+        const auto last_contact = g_last_pointer_contact[hand];
+        const bool contact_recent = last_contact != std::chrono::steady_clock::time_point{} &&
+            now - last_contact <= kPointerContactGrace;
+        const bool pointer_active = touch_contact || trigger_pressed || contact_recent;
+        if (pointer_active != g_last_pointer_ray_active[hand])
+        {
+            app_log("openxr", "Controller pointer ray %s (%s hand; touch=%d/%d trigger=%.2f click=%d grace=%ums)",
+                    pointer_active ? "shown" : "hidden", hand == 0 ? "left" : "right",
+                    input.trigger_touch_active ? 1 : 0, input.trigger_touched ? 1 : 0,
+                    input.trigger_value, input.trigger_down ? 1 : 0,
+                    static_cast<unsigned int>(kPointerContactGrace.count()));
+            g_last_pointer_ray_active[hand] = pointer_active;
+        }
+        return pointer_active;
+    }
+
     void get_float_action_state(XrAction action, XrPath subaction_path, bool* active, float* value)
     {
 
@@ -1013,8 +1232,12 @@ namespace
         if (XR_FAILED(sync_result))
         {
 
+            g_controller_actions_synced = false;
             g_controller_input = {};
+            g_last_pointer_contact = {};
+            g_last_pointer_ray_active = {false, false};
             g_previous_trigger_down = {false, false};
+            g_previous_grip_down = {false, false};
             g_previous_thumbstick_click = {false, false};
             g_zoom_reset_pending = false;
             g_previous_toggle_left = false;
@@ -1024,6 +1247,7 @@ namespace
             return;
         }
 
+        g_controller_actions_synced = true;
         log_interaction_profiles();
         VrSessionInputState next = {};
         bool left_toggle_active = false;
@@ -1035,6 +1259,17 @@ namespace
         (void)left_toggle_active;
         (void)right_toggle_active;
 
+        bool manual_left_active = false;
+        bool manual_right_active = false;
+        get_boolean_action_state(g_manual_toggle_action, g_hand_paths[0],
+                                 &manual_left_active, &next.left.manual_toggle_down);
+        get_boolean_action_state(g_manual_toggle_action, g_hand_paths[1],
+                                 &manual_right_active, &next.right.manual_toggle_down);
+        (void)manual_left_active;
+        (void)manual_right_active;
+        const bool manual_selection_down =
+            next.left.manual_toggle_down || next.right.manual_toggle_down;
+
         bool pause_left_active = false;
         bool pause_right_active = false;
         bool pause_left_down = false;
@@ -1043,12 +1278,25 @@ namespace
         get_boolean_action_state(g_pause_action, g_hand_paths[1], &pause_right_active, &pause_right_down);
         (void)pause_left_active;
         (void)pause_right_active;
-        const bool pause_down = pause_left_down || pause_right_down;
-        if (pause_down && !g_previous_pause) g_pause_pending = true;
+        const bool pause_down = !manual_selection_down &&
+            (pause_left_down || pause_right_down);
+        if (manual_selection_down)
+        {
+
+            g_pause_pending = false;
+            g_panel_toggle_pending = false;
+        }
+        else if (pause_down && !g_previous_pause)
+        {
+
+            g_pause_pending = true;
+        }
         g_previous_pause = pause_down;
 
-        const bool left_toggle_edge = next.left_toggle_down && !g_previous_toggle_left;
-        const bool right_toggle_edge = next.right_toggle_down && !g_previous_toggle_right;
+        const bool left_toggle_edge = !manual_selection_down &&
+            next.left_toggle_down && !g_previous_toggle_left;
+        const bool right_toggle_edge = !manual_selection_down &&
+            next.right_toggle_down && !g_previous_toggle_right;
         
         if (left_toggle_edge || right_toggle_edge)
         {
@@ -1065,9 +1313,17 @@ namespace
         {
 
             VrControllerInputState& input = *hands[hand];
+            bool grip_active = false;
+            get_float_action_state(g_grip_action, g_hand_paths[hand], &grip_active, &input.grip_value);
+            input.grip_value = std::clamp(input.grip_value, 0.0f, 1.0f);
+            const float grip_threshold = g_previous_grip_down[hand] ? 0.45f : 0.65f;
+            input.grip_down = grip_active && input.grip_value >= grip_threshold;
+            g_previous_grip_down[hand] = input.grip_down;
             bool trigger_active = false;
             get_float_action_state(g_trigger_action, g_hand_paths[hand],
                                 &trigger_active, &input.trigger_value);
+            get_boolean_action_state(g_trigger_touch_action, g_hand_paths[hand],
+                                     &input.trigger_touch_active, &input.trigger_touched);
             bool select_active = false;
             bool select_down = false;
             get_boolean_action_state(g_select_action, g_hand_paths[hand],
@@ -1128,6 +1384,30 @@ namespace
                     input.aim_orientation[3] = location.pose.orientation.w;
                 }
             }
+
+            pose_get_info.action = g_grip_pose_action;
+            XrActionStatePose grip_pose_state{XR_TYPE_ACTION_STATE_POSE};
+            if (XR_SUCCEEDED(xrGetActionStatePose(g_session, &pose_get_info, &grip_pose_state)) &&
+                grip_pose_state.isActive && g_grip_spaces[hand] != XR_NULL_HANDLE)
+            {
+
+                XrSpaceLocation grip_location{XR_TYPE_SPACE_LOCATION};
+                if (XR_SUCCEEDED(xrLocateSpace(g_grip_spaces[hand], g_space,
+                                            predicted_display_time, &grip_location)) &&
+                    (grip_location.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0 &&
+                    (grip_location.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0)
+                {
+
+                    input.grip_pose_valid = true;
+                    input.grip_position[0] = grip_location.pose.position.x;
+                    input.grip_position[1] = grip_location.pose.position.y;
+                    input.grip_position[2] = grip_location.pose.position.z;
+                    input.grip_orientation[0] = grip_location.pose.orientation.x;
+                    input.grip_orientation[1] = grip_location.pose.orientation.y;
+                    input.grip_orientation[2] = grip_location.pose.orientation.z;
+                    input.grip_orientation[3] = grip_location.pose.orientation.w;
+                }
+            }
         }
 
         g_controller_input = next;
@@ -1138,19 +1418,25 @@ namespace
             now - g_last_input_log >= std::chrono::seconds(2))
         {
 
-            app_log("openxr", "Controller raw: L[pose=%d trig=%.2f down=%d stickX=%.2f stickY=%.2f dpadRight=%d dpadDown=%d] R[pose=%d trig=%.2f down=%d stickX=%.2f stickY=%.2f B=%d A=%d]",
-                    next.left.aim_pose_valid ? 1 : 0, next.left.trigger_value,
-                    next.left.trigger_down ? 1 : 0, next.left.thumbstick_x, next.left.thumbstick_y,
-                    next.left_toggle_down ? 1 : 0, pause_left_down ? 1 : 0,
-                    next.right.aim_pose_valid ? 1 : 0, next.right.trigger_value,
-                    next.right.trigger_down ? 1 : 0, next.right.thumbstick_x, next.right.thumbstick_y,
-                    next.right_toggle_down ? 1 : 0, pause_right_down ? 1 : 0);
+            app_log("openxr", "Controller raw: L[aim=%d gripPose=%d trig=%.2f touch=%d/%d manual=%d squeeze=%.2f stickX=%.2f stickY=%.2f] R[aim=%d gripPose=%d trig=%.2f touch=%d/%d manual=%d squeeze=%.2f stickX=%.2f stickY=%.2f]",
+                    next.left.aim_pose_valid ? 1 : 0, next.left.grip_pose_valid ? 1 : 0,
+                    next.left.trigger_value, next.left.trigger_touch_active ? 1 : 0,
+                    next.left.trigger_touched ? 1 : 0, next.left.manual_toggle_down ? 1 : 0,
+                    next.left.grip_value, next.left.thumbstick_x, next.left.thumbstick_y,
+                    next.right.aim_pose_valid ? 1 : 0, next.right.grip_pose_valid ? 1 : 0,
+                    next.right.trigger_value, next.right.trigger_touch_active ? 1 : 0,
+                    next.right.trigger_touched ? 1 : 0, next.right.manual_toggle_down ? 1 : 0,
+                    next.right.grip_value, next.right.thumbstick_x, next.right.thumbstick_y);
             g_last_input_log = now;
         }
     }
 
     bool create_instance_and_system(void)
     {
+
+        const XrVersion preferred_api_version = XR_MAKE_VERSION(1, 1, 0);
+        const XrVersion compatibility_api_version = XR_MAKE_VERSION(1, 0, 0);
+        app_log("openxr", "Attempting OpenXR API 1.1; instance creation will fall back to 1.0 if required");
 
         uint32_t extension_count = 0;
         
@@ -1186,6 +1472,18 @@ namespace
         }
 
         std::vector<const char*> enabled_extensions = {XR_KHR_OPENGL_ENABLE_EXTENSION_NAME};
+        const bool render_model_extension_available =
+            has_extension(extensions, XR_EXT_RENDER_MODEL_EXTENSION_NAME);
+        const bool interaction_render_model_extension_available =
+            has_extension(extensions, XR_EXT_INTERACTION_RENDER_MODEL_EXTENSION_NAME);
+        bool controller_model_extensions_available =
+            render_model_extension_available && interaction_render_model_extension_available;
+        const bool uuid_extension_available = has_extension(extensions, XR_EXT_UUID_EXTENSION_NAME);
+        if (!controller_model_extensions_available)
+        {
+
+            app_log("openxr", "Runtime controller models are unavailable; pointer rays will use tracked aim poses");
+        }
         g_frame_profile_enabled = has_extension(extensions, kValveFrameInteractionExtension);
         
         if (g_frame_profile_enabled)
@@ -1212,21 +1510,90 @@ namespace
                     XR_KHR_GENERIC_CONTROLLER_EXTENSION_NAME);
         }
         
-        XrInstanceCreateInfo create_info{XR_TYPE_INSTANCE_CREATE_INFO};
-        std::snprintf(create_info.applicationInfo.applicationName,
-                    sizeof(create_info.applicationInfo.applicationName), "Tri_Player");
-        create_info.applicationInfo.applicationVersion = 1;
-        std::snprintf(create_info.applicationInfo.engineName,
-                    sizeof(create_info.applicationInfo.engineName), "Tri_Player OpenGL Renderer");
-        create_info.applicationInfo.engineVersion = 1;
-        create_info.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
-        create_info.enabledExtensionCount = static_cast<uint32_t>(enabled_extensions.size());
-        create_info.enabledExtensionNames = enabled_extensions.data();
+        XrVersion created_api_version = preferred_api_version;
+        bool controller_model_extensions_enabled = false;
+        XrResult instance_result = XR_ERROR_API_VERSION_UNSUPPORTED;
+        const auto try_create_instance = [&](XrVersion api_version, bool enable_controller_models,
+                                             bool enable_uuid_extension) -> XrResult
+        {
 
-        if (!xr_ok(xrCreateInstance(&create_info, &g_instance), "xrCreateInstance"))
+            std::vector<const char*> attempt_extensions = enabled_extensions;
+            if (enable_uuid_extension)
+            {
+                attempt_extensions.push_back(XR_EXT_UUID_EXTENSION_NAME);
+            }
+            if (enable_controller_models)
+            {
+                attempt_extensions.push_back(XR_EXT_RENDER_MODEL_EXTENSION_NAME);
+                attempt_extensions.push_back(XR_EXT_INTERACTION_RENDER_MODEL_EXTENSION_NAME);
+            }
+
+            XrInstanceCreateInfo create_info{XR_TYPE_INSTANCE_CREATE_INFO};
+            std::snprintf(create_info.applicationInfo.applicationName,
+                        sizeof(create_info.applicationInfo.applicationName), "Tri_Player");
+            create_info.applicationInfo.applicationVersion = 1;
+            std::snprintf(create_info.applicationInfo.engineName,
+                        sizeof(create_info.applicationInfo.engineName), "Tri_Player OpenGL Renderer");
+            create_info.applicationInfo.engineVersion = 1;
+            create_info.applicationInfo.apiVersion = api_version;
+            create_info.enabledExtensionCount = static_cast<uint32_t>(attempt_extensions.size());
+            create_info.enabledExtensionNames = attempt_extensions.data();
+
+            XrInstance attempt_instance = XR_NULL_HANDLE;
+            const XrResult result = xrCreateInstance(&create_info, &attempt_instance);
+            if (XR_SUCCEEDED(result))
+            {
+                g_instance = attempt_instance;
+                created_api_version = api_version;
+                return result;
+            }
+
+            app_log("openxr", "xrCreateInstance rejected API %u.%u.%u%s (XrResult %d)",
+                    XR_VERSION_MAJOR(api_version), XR_VERSION_MINOR(api_version),
+                    XR_VERSION_PATCH(api_version),
+                    enable_controller_models ? " with controller-model extensions" : "",
+                    static_cast<int>(result));
+            return result;
+        };
+
+        if (controller_model_extensions_available)
+        {
+            app_log("openxr", "Requesting runtime controller models through XR_EXT_render_model and XR_EXT_interaction_render_model with OpenXR 1.1");
+            instance_result = try_create_instance(preferred_api_version, true, false);
+            controller_model_extensions_enabled = XR_SUCCEEDED(instance_result);
+
+            if (XR_FAILED(instance_result) && uuid_extension_available)
+            {
+                app_log("openxr", "Retrying controller-model extensions with OpenXR 1.0 and XR_EXT_uuid");
+                instance_result = try_create_instance(compatibility_api_version, true, true);
+                controller_model_extensions_enabled = XR_SUCCEEDED(instance_result);
+            }
+        }
+
+        if (XR_FAILED(instance_result))
+        {
+            instance_result = try_create_instance(preferred_api_version, false, false);
+        }
+        if (XR_FAILED(instance_result))
+        {
+            instance_result = try_create_instance(compatibility_api_version, false, false);
+            created_api_version = compatibility_api_version;
+        }
+
+        if (!xr_ok(instance_result, "xrCreateInstance"))
         {
 
             return false;
+        }
+
+        controller_model_extensions_available = controller_model_extensions_enabled;
+        app_log("openxr", "OpenXR instance created using API %u.%u.%u; controller render models %s",
+                XR_VERSION_MAJOR(created_api_version), XR_VERSION_MINOR(created_api_version),
+                XR_VERSION_PATCH(created_api_version),
+                controller_model_extensions_available ? "enabled" : "unavailable");
+        if (!controller_model_extensions_available)
+        {
+            app_log("openxr", "Runtime controller models are unavailable; pointer rays remain enabled");
         }
 
         XrInstanceProperties instance_properties{XR_TYPE_INSTANCE_PROPERTIES};
@@ -1378,6 +1745,7 @@ namespace
 
             g_aim_action = XR_NULL_HANDLE;
             g_trigger_action = XR_NULL_HANDLE;
+            g_trigger_touch_action = XR_NULL_HANDLE;
             g_select_action = XR_NULL_HANDLE;
             g_thumbstick_x_action = XR_NULL_HANDLE;
             g_thumbstick_y_action = XR_NULL_HANDLE;
@@ -1519,6 +1887,44 @@ namespace
         return true;
     }
 
+    bool create_controller_depth_buffers(void)
+    {
+        if (g_eyes[0].width <= 0 || g_eyes[0].height <= 0 ||
+            g_eyes[1].width <= 0 || g_eyes[1].height <= 0 ||
+            !g_gl.gen_renderbuffers || !g_gl.delete_renderbuffers ||
+            !g_gl.bind_renderbuffer || !g_gl.renderbuffer_storage ||
+            !g_gl.framebuffer_renderbuffer)
+        {
+            return false;
+        }
+
+        g_gl.gen_renderbuffers(static_cast<GLsizei>(g_controller_depth_buffers.size()),
+                               g_controller_depth_buffers.data());
+        if (std::any_of(g_controller_depth_buffers.begin(), g_controller_depth_buffers.end(),
+                        [](GLuint value) { return value == 0; }))
+        {
+            if (g_gl.delete_renderbuffers)
+            {
+                g_gl.delete_renderbuffers(static_cast<GLsizei>(g_controller_depth_buffers.size()),
+                                          g_controller_depth_buffers.data());
+            }
+            g_controller_depth_buffers = {};
+            return false;
+        }
+
+        for (uint32_t eye_index = 0; eye_index < 2; ++eye_index)
+        {
+            g_gl.bind_renderbuffer(GL_RENDERBUFFER, g_controller_depth_buffers[eye_index]);
+            g_gl.renderbuffer_storage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24,
+                                      g_eyes[eye_index].width, g_eyes[eye_index].height);
+        }
+        g_gl.bind_renderbuffer(GL_RENDERBUFFER, 0);
+        g_controller_depth_ready = true;
+        app_log("openxr", "Controller depth buffers ready at full eye resolution: %dx%d per eye",
+                g_eyes[0].width, g_eyes[0].height);
+        return true;
+    }
+
     bool choose_environment_blend_mode(void)
     {
 
@@ -1635,6 +2041,13 @@ namespace
 
                 app_log("openxr", "Controller interaction profile changed; refreshing active profile information");
                 g_last_interaction_profiles = {XR_NULL_PATH, XR_NULL_PATH};
+                vr_controller_models_mark_dirty();
+            }
+            else if (event_buffer.type == XR_TYPE_EVENT_DATA_INTERACTION_RENDER_MODELS_CHANGED_EXT)
+            {
+
+                app_log("openxr", "Runtime controller render models changed; refreshing controller meshes");
+                vr_controller_models_mark_dirty();
             }
             else if (event_buffer.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING)
             {
@@ -1647,13 +2060,871 @@ namespace
         }
     }
 
+    void quaternion_matrix(const float quaternion[4], GLfloat matrix[16])
+    {
+
+        const float x = quaternion[0];
+        const float y = quaternion[1];
+        const float z = quaternion[2];
+        const float w = quaternion[3];
+        const float xx = x * x;
+        const float yy = y * y;
+        const float zz = z * z;
+        const float xy = x * y;
+        const float xz = x * z;
+        const float yz = y * z;
+        const float wx = w * x;
+        const float wy = w * y;
+        const float wz = w * z;
+
+        matrix[0] = 1.0f - 2.0f * (yy + zz);
+        matrix[1] = 2.0f * (xy + wz);
+        matrix[2] = 2.0f * (xz - wy);
+        matrix[3] = 0.0f;
+        matrix[4] = 2.0f * (xy - wz);
+        matrix[5] = 1.0f - 2.0f * (xx + zz);
+        matrix[6] = 2.0f * (yz + wx);
+        matrix[7] = 0.0f;
+        matrix[8] = 2.0f * (xz + wy);
+        matrix[9] = 2.0f * (yz - wx);
+        matrix[10] = 1.0f - 2.0f * (xx + yy);
+        matrix[11] = 0.0f;
+        matrix[12] = 0.0f;
+        matrix[13] = 0.0f;
+        matrix[14] = 0.0f;
+        matrix[15] = 1.0f;
+    }
+
+    void rotate_vector_by_quaternion(const float quaternion[4], const float vector[3], float result[3])
+    {
+        const float tx = 2.0f * (quaternion[1] * vector[2] - quaternion[2] * vector[1]);
+        const float ty = 2.0f * (quaternion[2] * vector[0] - quaternion[0] * vector[2]);
+        const float tz = 2.0f * (quaternion[0] * vector[1] - quaternion[1] * vector[0]);
+        result[0] = vector[0] + quaternion[3] * tx +
+                    quaternion[1] * tz - quaternion[2] * ty;
+        result[1] = vector[1] + quaternion[3] * ty +
+                    quaternion[2] * tx - quaternion[0] * tz;
+        result[2] = vector[2] + quaternion[3] * tz +
+                    quaternion[0] * ty - quaternion[1] * tx;
+    }
+
+    bool intersect_pointer_ray_with_quad_plane(const float origin[3], const float direction[3],
+                                               const XrPosef& pose, float* distance)
+    {
+        const float orientation[4] = {pose.orientation.x, pose.orientation.y,
+                                      pose.orientation.z, pose.orientation.w};
+        const float local_normal[3] = {0.0f, 0.0f, 1.0f};
+        float normal[3] = {};
+        rotate_vector_by_quaternion(orientation, local_normal, normal);
+        const float denominator = direction[0] * normal[0] +
+                                  direction[1] * normal[1] +
+                                  direction[2] * normal[2];
+        if (denominator >= -0.0001f) return false;
+
+        const float to_plane[3] = {pose.position.x - origin[0],
+                                   pose.position.y - origin[1],
+                                   pose.position.z - origin[2]};
+        const float ray_distance = (to_plane[0] * normal[0] +
+                                    to_plane[1] * normal[1] +
+                                    to_plane[2] * normal[2]) / denominator;
+        if (ray_distance <= 0.02f || ray_distance > 10.0f) return false;
+
+        *distance = ray_distance;
+        return true;
+    }
+
+    bool normalize_vector(float value[3])
+    {
+
+        const float length = std::sqrt(value[0] * value[0] + value[1] * value[1] + value[2] * value[2]);
+        if (length < 0.0001f) return false;
+        value[0] /= length;
+        value[1] /= length;
+        value[2] /= length;
+        return true;
+    }
+
+    void cross_product(const float left[3], const float right[3], float result[3])
+    {
+
+        result[0] = left[1] * right[2] - left[2] * right[1];
+        result[1] = left[2] * right[0] - left[0] * right[2];
+        result[2] = left[0] * right[1] - left[1] * right[0];
+    }
+
+    bool controller_models_should_render(void)
+    {
+        return vr_controller_models_enabled() && (g_panel_visible || g_keyboard_visible);
+    }
+
+    void draw_runtime_controller_models(const EyeSwapchain& eye, const XrView& view, bool depth_test)
+    {
+        if (!controller_models_should_render() || !g_gl.use_program) return;
+
+        GLint previous_program = 0;
+        glGetIntegerv(GL_CURRENT_PROGRAM, &previous_program);
+        g_gl.use_program(0);
+        vr_controller_models_render(view, eye.width, eye.height, depth_test,
+                                    g_controller_input.left.aim_pose_valid ||
+                                        g_controller_input.left.grip_pose_valid,
+                                    g_controller_input.right.aim_pose_valid ||
+                                        g_controller_input.right.grip_pose_valid);
+        g_gl.use_program(static_cast<GLuint>(previous_program));
+    }
+
+    bool ensure_projection_copy_texture(GLuint& texture, int& texture_width, int& texture_height,
+                                        int width, int height)
+    {
+        if (width <= 0 || height <= 0 || g_color_format == 0) return false;
+
+        GLint previous_texture_binding = 0;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous_texture_binding);
+        if (!texture) glGenTextures(1, &texture);
+        if (!texture)
+        {
+            glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous_texture_binding));
+            return false;
+        }
+
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        if (texture_width != width || texture_height != height)
+        {
+            glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(g_color_format),
+                         width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            GLint allocated_width = 0;
+            GLint allocated_height = 0;
+            glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &allocated_width);
+            glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &allocated_height);
+            if (allocated_width != width || allocated_height != height)
+            {
+                glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous_texture_binding));
+                return false;
+            }
+            texture_width = width;
+            texture_height = height;
+        }
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous_texture_binding));
+        return true;
+    }
+
+    bool copy_acquired_surface_to_projection_texture(const EyeSwapchain& surface,
+                                                      uint32_t image_index,
+                                                      GLuint& texture,
+                                                      int& texture_width,
+                                                      int& texture_height)
+    {
+        if (image_index >= surface.images.size() || !surface.images[image_index].image ||
+            !g_framebuffer || !g_gl.bind_framebuffer ||
+            !ensure_projection_copy_texture(texture, texture_width, texture_height,
+                                            surface.width, surface.height))
+        {
+            return false;
+        }
+
+        GLint previous_read_framebuffer = 0;
+        GLint previous_texture_binding = 0;
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous_read_framebuffer);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous_texture_binding);
+        g_gl.bind_framebuffer(GL_READ_FRAMEBUFFER, g_framebuffer);
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0,
+                            surface.width, surface.height);
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous_texture_binding));
+        g_gl.bind_framebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(previous_read_framebuffer));
+        return true;
+    }
+
+    void draw_ui_quad_in_projection(const EyeSwapchain& target_eye, const XrView& view,
+                                    GLuint surface_texture,
+                                    const XrPosef& pose, const XrExtent2Df& size)
+    {
+        if (!surface_texture || size.width <= 0.0f || size.height <= 0.0f || !g_gl.use_program)
+        {
+            return;
+        }
+
+        GLint previous_program = 0;
+        GLint previous_matrix_mode = GL_MODELVIEW;
+        glGetIntegerv(GL_CURRENT_PROGRAM, &previous_program);
+        glGetIntegerv(GL_MATRIX_MODE, &previous_matrix_mode);
+        const GLboolean previous_framebuffer_srgb = glIsEnabled(GL_FRAMEBUFFER_SRGB);
+        glPushAttrib(GL_ALL_ATTRIB_BITS);
+        g_gl.use_program(0);
+        glDisable(GL_LIGHTING);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_DEPTH_TEST);
+        glDepthMask(GL_FALSE);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        if (g_color_format == GL_SRGB8_ALPHA8) glEnable(GL_FRAMEBUFFER_SRGB);
+        else glDisable(GL_FRAMEBUFFER_SRGB);
+        glEnable(GL_TEXTURE_2D);
+        glBindTexture(GL_TEXTURE_2D, surface_texture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+        glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+        glViewport(0, 0, target_eye.width, target_eye.height);
+
+        const float near_clip = 0.03f;
+        const float far_clip = 50.0f;
+        glMatrixMode(GL_PROJECTION);
+        glPushMatrix();
+        glLoadIdentity();
+        glFrustum(near_clip * std::tan(view.fov.angleLeft),
+                  near_clip * std::tan(view.fov.angleRight),
+                  near_clip * std::tan(view.fov.angleDown),
+                  near_clip * std::tan(view.fov.angleUp), near_clip, far_clip);
+
+        const float inverse_view_orientation[4] = {
+            -view.pose.orientation.x, -view.pose.orientation.y,
+            -view.pose.orientation.z, view.pose.orientation.w
+        };
+        const float surface_orientation[4] = {
+            pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w
+        };
+        GLfloat view_rotation[16] = {};
+        GLfloat surface_rotation[16] = {};
+        quaternion_matrix(inverse_view_orientation, view_rotation);
+        quaternion_matrix(surface_orientation, surface_rotation);
+
+        glMatrixMode(GL_MODELVIEW);
+        glPushMatrix();
+        glLoadIdentity();
+        glMultMatrixf(view_rotation);
+        glTranslatef(-view.pose.position.x, -view.pose.position.y, -view.pose.position.z);
+        glTranslatef(pose.position.x, pose.position.y, pose.position.z);
+        glMultMatrixf(surface_rotation);
+
+        const float half_width = size.width * 0.5f;
+        const float half_height = size.height * 0.5f;
+        glBegin(GL_QUADS);
+        glTexCoord2f(0.0f, 0.0f);
+        glVertex3f(-half_width, -half_height, 0.0f);
+        glTexCoord2f(1.0f, 0.0f);
+        glVertex3f(half_width, -half_height, 0.0f);
+        glTexCoord2f(1.0f, 1.0f);
+        glVertex3f(half_width, half_height, 0.0f);
+        glTexCoord2f(0.0f, 1.0f);
+        glVertex3f(-half_width, half_height, 0.0f);
+        glEnd();
+
+        glPopMatrix();
+        glMatrixMode(GL_PROJECTION);
+        glPopMatrix();
+        glMatrixMode(static_cast<GLenum>(previous_matrix_mode));
+        glPopAttrib();
+        if (previous_framebuffer_srgb) glEnable(GL_FRAMEBUFFER_SRGB);
+        else glDisable(GL_FRAMEBUFFER_SRGB);
+        g_gl.use_program(static_cast<GLuint>(previous_program));
+    }
+
+    void draw_projection_ui_surfaces(const EyeSwapchain& target_eye, const XrView& view)
+    {
+        if (g_panel_visible && g_panel_projection_texture_valid)
+        {
+            draw_ui_quad_in_projection(target_eye, view, g_panel_projection_texture,
+                                       g_panel_pose, g_panel_size);
+        }
+        if (g_keyboard_visible && g_keyboard_projection_texture_valid)
+        {
+            draw_ui_quad_in_projection(target_eye, view, g_keyboard_projection_texture,
+                                       g_keyboard_pose, g_keyboard_size);
+        }
+    }
+
+    void draw_controller_models_in_projection(const EyeSwapchain& eye, uint32_t eye_index,
+                                              const XrView& view)
+    {
+        if (!controller_models_should_render()) return;
+
+        bool depth_test = false;
+        bool depth_attached = false;
+        if (g_controller_depth_ready && eye_index < g_controller_depth_buffers.size())
+        {
+            g_gl.framebuffer_renderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER,
+                                          g_controller_depth_buffers[eye_index]);
+            if (g_gl.check_framebuffer_status(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE)
+            {
+                glDepthMask(GL_TRUE);
+                glClearDepth(1.0);
+                glClear(GL_DEPTH_BUFFER_BIT);
+                depth_test = true;
+                depth_attached = true;
+            }
+            else
+            {
+                app_log("openxr", "Full-resolution controller depth attachment incomplete for %s eye; rendering without depth testing",
+                        eye_index == 0 ? "left" : "right");
+                g_gl.framebuffer_renderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
+            }
+        }
+
+        draw_runtime_controller_models(eye, view, depth_test);
+        if (depth_attached)
+        {
+            g_gl.framebuffer_renderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
+        }
+    }
+
+    void draw_controller_pointer_rays(const EyeSwapchain& eye, const XrView& view)
+    {
+        if ((!g_panel_visible && !g_keyboard_visible) || !g_gl.use_program) return;
+
+        GLint previous_program = 0;
+        GLint previous_matrix_mode = GL_MODELVIEW;
+        GLint previous_viewport[4] = {};
+        glGetIntegerv(GL_CURRENT_PROGRAM, &previous_program);
+        glGetIntegerv(GL_MATRIX_MODE, &previous_matrix_mode);
+        glGetIntegerv(GL_VIEWPORT, previous_viewport);
+        glPushAttrib(GL_ALL_ATTRIB_BITS);
+
+        g_gl.use_program(0);
+        glDisable(GL_TEXTURE_2D);
+        glDisable(GL_LIGHTING);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_SCISSOR_TEST);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glViewport(0, 0, eye.width, eye.height);
+
+        const float near_clip = 0.03f;
+        const float far_clip = 50.0f;
+        glMatrixMode(GL_PROJECTION);
+        glPushMatrix();
+        glLoadIdentity();
+        glFrustum(near_clip * std::tan(view.fov.angleLeft),
+                  near_clip * std::tan(view.fov.angleRight),
+                  near_clip * std::tan(view.fov.angleDown),
+                  near_clip * std::tan(view.fov.angleUp), near_clip, far_clip);
+
+        const float inverse_view_orientation[4] = {
+            -view.pose.orientation.x, -view.pose.orientation.y,
+            -view.pose.orientation.z, view.pose.orientation.w
+        };
+        GLfloat view_rotation[16] = {};
+        quaternion_matrix(inverse_view_orientation, view_rotation);
+        glMatrixMode(GL_MODELVIEW);
+        glPushMatrix();
+        glLoadIdentity();
+        glMultMatrixf(view_rotation);
+        glTranslatef(-view.pose.position.x, -view.pose.position.y, -view.pose.position.z);
+
+        const VrControllerInputState* hands[] = {&g_controller_input.left, &g_controller_input.right};
+        constexpr int kRaySegments = 32;
+        constexpr float kRayHalfWidth = 0.00175f;
+        constexpr float kFadeStart = 0.72f;
+        for (int hand = 0; hand < 2; ++hand)
+        {
+            if (hand == g_manual_control_hand || !hands[hand]->aim_pose_valid) continue;
+
+            const VrControllerInputState& input = *hands[hand];
+            if (!controller_pointer_active(input, static_cast<size_t>(hand))) continue;
+
+            const float origin[3] = {input.aim_position[0], input.aim_position[1], input.aim_position[2]};
+            const float local_forward[3] = {0.0f, 0.0f, -1.0f};
+            float direction[3] = {};
+            rotate_vector_by_quaternion(input.aim_orientation, local_forward, direction);
+            if (!normalize_vector(direction)) continue;
+
+            float ray_length = 2.5f;
+            float candidate_distance = 0.0f;
+            bool has_menu_plane = false;
+            if (g_panel_visible && intersect_pointer_ray_with_quad_plane(origin, direction,
+                g_panel_pose, &candidate_distance))
+            {
+                ray_length = candidate_distance;
+                has_menu_plane = true;
+            }
+            if (g_keyboard_visible && intersect_pointer_ray_with_quad_plane(origin, direction,
+                g_keyboard_pose, &candidate_distance) &&
+                (!has_menu_plane || candidate_distance < ray_length))
+            {
+                ray_length = candidate_distance;
+                has_menu_plane = true;
+            }
+            if (has_menu_plane) ray_length = std::max(0.02f, ray_length - 0.003f);
+
+            float toward_viewer[3] = {
+                view.pose.position.x - origin[0],
+                view.pose.position.y - origin[1],
+                view.pose.position.z - origin[2]
+            };
+            const float viewer_along_ray = toward_viewer[0] * direction[0] +
+                toward_viewer[1] * direction[1] + toward_viewer[2] * direction[2];
+            for (int axis = 0; axis < 3; ++axis)
+                toward_viewer[axis] -= direction[axis] * viewer_along_ray;
+
+            float side[3] = {};
+            if (!normalize_vector(toward_viewer))
+            {
+                const float fallback_up[3] = {0.0f, 1.0f, 0.0f};
+                cross_product(direction, fallback_up, toward_viewer);
+                if (!normalize_vector(toward_viewer))
+                {
+                    const float fallback_right[3] = {1.0f, 0.0f, 0.0f};
+                    cross_product(direction, fallback_right, toward_viewer);
+                    if (!normalize_vector(toward_viewer)) continue;
+                }
+            }
+            cross_product(direction, toward_viewer, side);
+            if (!normalize_vector(side)) continue;
+
+            const float red = hand == 0 ? 0.25f : 0.52f;
+            const float green = hand == 0 ? 0.78f : 0.86f;
+            const float blue = 1.0f;
+            glBegin(GL_TRIANGLE_STRIP);
+            for (int segment = 0; segment <= kRaySegments; ++segment)
+            {
+                const float t = static_cast<float>(segment) / static_cast<float>(kRaySegments);
+                const float fade_t = std::max(0.0f, std::min(1.0f,
+                    (t - kFadeStart) / (1.0f - kFadeStart)));
+                const float fade_curve = fade_t * fade_t * (3.0f - 2.0f * fade_t);
+                const float alpha = 0.92f * (1.0f - fade_curve);
+                const float center[3] = {
+                    origin[0] + direction[0] * ray_length * t,
+                    origin[1] + direction[1] * ray_length * t,
+                    origin[2] + direction[2] * ray_length * t
+                };
+                glColor4f(red, green, blue, alpha);
+                glVertex3f(center[0] - side[0] * kRayHalfWidth,
+                           center[1] - side[1] * kRayHalfWidth,
+                           center[2] - side[2] * kRayHalfWidth);
+                glVertex3f(center[0] + side[0] * kRayHalfWidth,
+                           center[1] + side[1] * kRayHalfWidth,
+                           center[2] + side[2] * kRayHalfWidth);
+            }
+            glEnd();
+        }
+
+        glPopMatrix();
+        glMatrixMode(GL_PROJECTION);
+        glPopMatrix();
+        glMatrixMode(static_cast<GLenum>(previous_matrix_mode));
+        glPopAttrib();
+        glViewport(previous_viewport[0], previous_viewport[1],
+                   previous_viewport[2], previous_viewport[3]);
+        g_gl.use_program(static_cast<GLuint>(previous_program));
+    }
+
+    void draw_manual_control_cylinder(const EyeSwapchain& eye, const XrView& view)
+    {
+
+        if (!g_manual_cylinder_visible || !g_gl.use_program)
+        {
+
+            return;
+        }
+
+        GLint previous_program = 0;
+        GLint previous_matrix_mode = GL_MODELVIEW;
+        GLint previous_viewport[4] = {};
+        glGetIntegerv(GL_CURRENT_PROGRAM, &previous_program);
+        glGetIntegerv(GL_MATRIX_MODE, &previous_matrix_mode);
+        glGetIntegerv(GL_VIEWPORT, previous_viewport);
+        glPushAttrib(GL_ALL_ATTRIB_BITS);
+
+        g_gl.use_program(0);
+        glDisable(GL_TEXTURE_2D);
+        glDisable(GL_LIGHTING);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_BLEND);
+        glDisable(GL_SCISSOR_TEST);
+        glShadeModel(GL_SMOOTH);
+        glViewport(0, 0, eye.width, eye.height);
+
+        const float near_clip = 0.03f;
+        const float far_clip = 50.0f;
+        const float tan_left = std::tan(view.fov.angleLeft);
+        const float tan_right = std::tan(view.fov.angleRight);
+        const float tan_down = std::tan(view.fov.angleDown);
+        const float tan_up = std::tan(view.fov.angleUp);
+
+        glMatrixMode(GL_PROJECTION);
+        glPushMatrix();
+        glLoadIdentity();
+        glFrustum(near_clip * tan_left, near_clip * tan_right,
+                  near_clip * tan_down, near_clip * tan_up,
+                  near_clip, far_clip);
+
+        const float inverse_view_orientation[4] = {
+            -view.pose.orientation.x,
+            -view.pose.orientation.y,
+            -view.pose.orientation.z,
+            view.pose.orientation.w
+        };
+        GLfloat view_rotation[16] = {};
+        GLfloat model_rotation[16] = {};
+        quaternion_matrix(inverse_view_orientation, view_rotation);
+        const float model_orientation[4] = {
+            g_manual_cylinder_pose.orientation.x,
+            g_manual_cylinder_pose.orientation.y,
+            g_manual_cylinder_pose.orientation.z,
+            g_manual_cylinder_pose.orientation.w
+        };
+        quaternion_matrix(model_orientation, model_rotation);
+
+        glMatrixMode(GL_MODELVIEW);
+        glPushMatrix();
+        glLoadIdentity();
+        glMultMatrixf(view_rotation);
+        glTranslatef(-view.pose.position.x, -view.pose.position.y, -view.pose.position.z);
+        glTranslatef(g_manual_cylinder_pose.position.x,
+                     g_manual_cylinder_pose.position.y,
+                     g_manual_cylinder_pose.position.z);
+        glMultMatrixf(model_rotation);
+
+        constexpr int segments = 32;
+        constexpr float radius = 0.022f;
+        constexpr float half_height = 0.075f;
+        constexpr float pi = 3.14159265358979323846f;
+
+        glBegin(GL_QUAD_STRIP);
+        for (int segment = 0; segment <= segments; ++segment)
+        {
+
+            const float angle = 2.0f * pi * static_cast<float>(segment) / static_cast<float>(segments);
+            const float x = radius * std::cos(angle);
+            const float z = radius * std::sin(angle);
+            glColor4f(0.035f, 0.20f, 0.76f, 1.0f);
+            glVertex3f(x, -half_height, z);
+            glColor4f(0.08f, 0.42f, 1.0f, 1.0f);
+            glVertex3f(x, half_height, z);
+        }
+        glEnd();
+
+        glBegin(GL_TRIANGLE_FAN);
+        glColor4f(0.18f, 0.58f, 1.0f, 1.0f);
+        glVertex3f(0.0f, half_height, 0.0f);
+        for (int segment = 0; segment <= segments; ++segment)
+        {
+
+            const float angle = 2.0f * pi * static_cast<float>(segment) / static_cast<float>(segments);
+            glVertex3f(radius * std::cos(angle), half_height,
+                       radius * std::sin(angle));
+        }
+        glEnd();
+
+        glBegin(GL_TRIANGLE_FAN);
+        glColor4f(0.025f, 0.12f, 0.52f, 1.0f);
+        glVertex3f(0.0f, -half_height, 0.0f);
+        for (int segment = segments; segment >= 0; --segment)
+        {
+
+            const float angle = 2.0f * pi * static_cast<float>(segment) / static_cast<float>(segments);
+            glVertex3f(radius * std::cos(angle), -half_height,
+                       radius * std::sin(angle));
+        }
+        glEnd();
+
+        glMatrixMode(GL_MODELVIEW);
+        glPopMatrix();
+        glMatrixMode(GL_PROJECTION);
+        glPopMatrix();
+        glMatrixMode(static_cast<GLenum>(previous_matrix_mode));
+        glPopAttrib();
+        glViewport(previous_viewport[0], previous_viewport[1],
+                   previous_viewport[2], previous_viewport[3]);
+        g_gl.use_program(static_cast<GLuint>(previous_program));
+    }
+
+    std::filesystem::path steamvr_background_path(void)
+    {
+
+        std::vector<std::filesystem::path> config_paths;
+        std::vector<std::filesystem::path> runtime_paths;
+        wchar_t local_app_data[MAX_PATH] = {};
+        const DWORD local_app_data_length = GetEnvironmentVariableW(
+            L"LOCALAPPDATA", local_app_data, static_cast<DWORD>((sizeof(local_app_data) / sizeof(local_app_data[0]))));
+        if (local_app_data_length > 0 && local_app_data_length < (sizeof(local_app_data) / sizeof(local_app_data[0])))
+        {
+            const std::filesystem::path paths_file =
+                std::filesystem::path(local_app_data) / L"openvr" / L"openvrpaths.vrpath";
+            std::ifstream input(paths_file, std::ios::binary);
+            if (input)
+            {
+                const nlohmann::json paths = nlohmann::json::parse(input, nullptr, false, true);
+                if (paths.is_object())
+                {
+                    for (const char* key : {"config", "runtime"})
+                    {
+                        const auto found = paths.find(key);
+                        if (found == paths.end() || !found->is_array()) continue;
+                        for (const auto& entry : *found)
+                        {
+                            if (!entry.is_string()) continue;
+                            try
+                            {
+                                const std::filesystem::path path = std::filesystem::u8path(entry.get<std::string>());
+                                if (key[0] == 'c') config_paths.push_back(path);
+                                else runtime_paths.push_back(path);
+                            }
+                            catch (...)
+                            {
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (const std::filesystem::path& runtime_path : runtime_paths)
+        {
+            const std::filesystem::path candidate =
+                runtime_path / L"resources" / L"backgrounds" / L"aurorasky.png";
+            std::error_code error;
+            if (std::filesystem::is_regular_file(candidate, error) && !error)
+            {
+                app_log("openxr", "Using SteamVR Aurora skybox asset: %ls", candidate.c_str());
+                return candidate;
+            }
+        }
+
+        for (const std::filesystem::path& config_path : config_paths)
+        {
+            std::ifstream input(config_path / L"steamvr.vrsettings", std::ios::binary);
+            if (!input) continue;
+            const nlohmann::json settings = nlohmann::json::parse(input, nullptr, false, true);
+            if (!settings.is_object()) continue;
+            const auto steamvr = settings.find("steamvr");
+            if (steamvr == settings.end() || !steamvr->is_object()) continue;
+            const auto background = steamvr->find("background");
+            if (background == steamvr->end() || !background->is_string()) continue;
+            try
+            {
+                std::filesystem::path selected = std::filesystem::u8path(background->get<std::string>());
+                if (selected.is_relative())
+                {
+                    const std::filesystem::path config_relative = config_path / selected;
+                    std::error_code config_error;
+                    if (std::filesystem::is_regular_file(config_relative, config_error) && !config_error)
+                    {
+                        selected = config_relative;
+                    }
+                    else
+                    {
+                        bool found_in_runtime = false;
+                        for (const std::filesystem::path& runtime_path : runtime_paths)
+                        {
+                            const std::filesystem::path runtime_relative =
+                                runtime_path / L"resources" / L"backgrounds" / selected.filename();
+                            std::error_code runtime_error;
+                            if (std::filesystem::is_regular_file(runtime_relative, runtime_error) && !runtime_error)
+                            {
+                                selected = runtime_relative;
+                                found_in_runtime = true;
+                                break;
+                            }
+                        }
+                        if (!found_in_runtime) continue;
+                    }
+                }
+                std::error_code error;
+                if (std::filesystem::is_regular_file(selected, error) && !error)
+                {
+                    app_log("openxr", "Using selected SteamVR background: %ls", selected.c_str());
+                    return selected;
+                }
+            }
+            catch (...)
+            {
+            }
+        }
+
+        for (const std::filesystem::path& runtime_path : runtime_paths)
+        {
+            for (const wchar_t* file_name : {L"viveNight.png", L"transition_background.png"})
+            {
+                const std::filesystem::path candidate = runtime_path / L"resources" / L"backgrounds" / file_name;
+                std::error_code error;
+                if (std::filesystem::is_regular_file(candidate, error) && !error)
+                {
+                    app_log("openxr", "Using SteamVR default background fallback: %ls", candidate.c_str());
+                    return candidate;
+                }
+            }
+        }
+
+        wchar_t program_files_x86[MAX_PATH] = {};
+        const DWORD program_files_length = GetEnvironmentVariableW(
+            L"ProgramFiles(x86)", program_files_x86, static_cast<DWORD>((sizeof(program_files_x86) / sizeof(program_files_x86[0]))));
+        if (program_files_length > 0 && program_files_length < (sizeof(program_files_x86) / sizeof(program_files_x86[0])))
+        {
+            const std::filesystem::path runtime_path =
+                std::filesystem::path(program_files_x86) / L"Steam" / L"steamapps" / L"common" / L"SteamVR";
+            for (const wchar_t* file_name : {L"aurorasky.png", L"viveNight.png", L"transition_background.png"})
+            {
+                const std::filesystem::path candidate = runtime_path / L"resources" / L"backgrounds" / file_name;
+                std::error_code error;
+                if (std::filesystem::is_regular_file(candidate, error) && !error)
+                {
+                    app_log("openxr", "Using SteamVR default background fallback: %ls", candidate.c_str());
+                    return candidate;
+                }
+            }
+        }
+
+        return {};
+    }
+
+    bool load_steamvr_background_texture(void)
+    {
+
+        if (g_steamvr_background_texture) return true;
+        if (g_steamvr_background_load_attempted) return false;
+        g_steamvr_background_load_attempted = true;
+
+        const std::filesystem::path path = steamvr_background_path();
+        if (path.empty())
+        {
+            app_log("openxr", "No SteamVR background image was found; empty non-AR VR view will remain black");
+            return false;
+        }
+
+        const HRESULT com_result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        const bool uninitialize_com = com_result == S_OK || com_result == S_FALSE;
+        if (FAILED(com_result) && com_result != RPC_E_CHANGED_MODE)
+        {
+            app_log("openxr", "SteamVR background COM initialization failed: 0x%08lX",
+                    static_cast<unsigned long>(com_result));
+            return false;
+        }
+
+        Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
+        Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
+        Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
+        Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+        UINT width = 0;
+        UINT height = 0;
+        HRESULT result = CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                                          CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+        if (SUCCEEDED(result))
+        {
+            result = factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                                        WICDecodeMetadataCacheOnLoad, &decoder);
+        }
+        if (SUCCEEDED(result)) result = decoder->GetFrame(0, &frame);
+        if (SUCCEEDED(result)) result = frame->GetSize(&width, &height);
+
+        GLint maximum_texture_size = 0;
+        glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maximum_texture_size);
+        const uint64_t pixel_count = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+        if (SUCCEEDED(result) && width > 0 && height > 0 &&
+            width <= static_cast<UINT>(std::numeric_limits<GLsizei>::max()) &&
+            height <= static_cast<UINT>(std::numeric_limits<GLsizei>::max()) &&
+            width <= std::numeric_limits<UINT>::max() / 4 &&
+            pixel_count <= static_cast<uint64_t>(std::numeric_limits<UINT>::max() / 4) &&
+            pixel_count <= static_cast<uint64_t>(std::numeric_limits<size_t>::max() / 4) &&
+            (maximum_texture_size <= 0 ||
+             (width <= static_cast<UINT>(maximum_texture_size) &&
+              height <= static_cast<UINT>(maximum_texture_size))))
+        {
+            result = factory->CreateFormatConverter(&converter);
+        }
+        else if (SUCCEEDED(result))
+        {
+            result = E_INVALIDARG;
+        }
+        if (SUCCEEDED(result))
+        {
+            result = converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppRGBA,
+                                            WICBitmapDitherTypeNone, nullptr, 0.0,
+                                            WICBitmapPaletteTypeCustom);
+        }
+
+        std::vector<BYTE> pixels;
+        if (SUCCEEDED(result))
+        {
+            const UINT stride = width * 4;
+            pixels.resize(static_cast<size_t>(stride) * height);
+            result = converter->CopyPixels(nullptr, stride,
+                                           static_cast<UINT>(pixels.size()), pixels.data());
+        }
+
+        if (SUCCEEDED(result))
+        {
+            for (size_t index = 3; index < pixels.size(); index += 4) pixels[index] = 255;
+        }
+
+        converter.Reset();
+        frame.Reset();
+        decoder.Reset();
+        factory.Reset();
+        if (uninitialize_com) CoUninitialize();
+        if (FAILED(result))
+        {
+            app_log("openxr", "Could not decode SteamVR background '%ls': 0x%08lX",
+                    path.c_str(), static_cast<unsigned long>(result));
+            return false;
+        }
+
+        GLint previous_active_texture = GL_TEXTURE0;
+        GLint previous_texture = 0;
+        GLint previous_unpack_alignment = 4;
+        if (g_gl.active_texture)
+        {
+            glGetIntegerv(GL_ACTIVE_TEXTURE, &previous_active_texture);
+            g_gl.active_texture(GL_TEXTURE0);
+        }
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous_texture);
+        glGetIntegerv(GL_UNPACK_ALIGNMENT, &previous_unpack_alignment);
+        while (glGetError() != GL_NO_ERROR)
+        {
+        }
+
+        GLuint texture = 0;
+        glGenTextures(1, &texture);
+        if (texture)
+        {
+            glBindTexture(GL_TEXTURE_2D, texture);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8,
+                         static_cast<GLsizei>(width), static_cast<GLsizei>(height),
+                         0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+        }
+        const GLenum upload_error = glGetError();
+        glPixelStorei(GL_UNPACK_ALIGNMENT, previous_unpack_alignment);
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous_texture));
+        if (g_gl.active_texture) g_gl.active_texture(static_cast<GLenum>(previous_active_texture));
+
+        if (!texture || upload_error != GL_NO_ERROR)
+        {
+            if (texture) glDeleteTextures(1, &texture);
+            app_log("openxr", "Could not upload SteamVR background texture (OpenGL error 0x%04X)",
+                    static_cast<unsigned int>(upload_error));
+            return false;
+        }
+
+        g_steamvr_background_texture = texture;
+        g_steamvr_background_width = static_cast<int>(width);
+        g_steamvr_background_height = static_cast<int>(height);
+        app_log("openxr", "SteamVR background loaded: %ux%u", width, height);
+        return true;
+    }
+
     bool render_eye(uint32_t eye_index,
                     const XrView& view,
                     const unsigned int source_texture,
                     const int source_width,
                     const int source_height,
                     const VideoFormat& format,
-                    bool image_source)
+                    bool image_source,
+                    bool steamvr_background,
+                    unsigned int environment_background_texture)
     {
 
         EyeSwapchain& eye = g_eyes[eye_index];
@@ -1688,7 +2959,7 @@ namespace
             return false;
         }
 
-        if (g_alpha_blend_enabled && (!source_texture || source_width <= 0 || source_height <= 0))
+        if (!source_texture || source_width <= 0 || source_height <= 0)
         {
 
             GLint previous_viewport[4] = {};
@@ -1703,8 +2974,15 @@ namespace
             glDisable(GL_SCISSOR_TEST);
             glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
             glViewport(0, 0, eye.width, eye.height);
-            glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+            glClearColor(0.0f, 0.0f, 0.0f, g_alpha_blend_enabled ? 0.0f : 1.0f);
             glClear(GL_COLOR_BUFFER_BIT);
+            if (controller_models_should_render())
+            {
+                draw_projection_ui_surfaces(eye, view);
+                draw_controller_models_in_projection(eye, eye_index, view);
+            }
+            draw_controller_pointer_rays(eye, view);
+            draw_manual_control_cylinder(eye, view);
 
             if (previous_scissor) glEnable(GL_SCISSOR_TEST);
             glColorMask(previous_color_mask[0], previous_color_mask[1],
@@ -1778,14 +3056,33 @@ namespace
             const float tan_right = std::tan(view.fov.angleRight);
             const float tan_down = std::tan(view.fov.angleDown);
             const float tan_up = std::tan(view.fov.angleUp);
+            bool environment_underlay_rendered = false;
+            if (!g_alpha_blend_enabled && environment_background_texture != 0)
+            {
+                VideoFormat environment_format{};
+                environment_format.projection = VrProjection::Equirectangular;
+                environment_format.stereo = VrStereo::Mono;
+                environment_format.aspect = VrAspect::Auto;
+                environment_format.fov_degrees = 360;
+                environment_format.pixel_aspect_ratio = 1.0;
+                environment_format.stereo_horizontal_offset = 0.0;
+                environment_format.stereo_swap_eyes = false;
+                environment_underlay_rendered = vr_preview_render_openxr_eye(
+                    environment_background_texture, g_steamvr_background_width,
+                    g_steamvr_background_height, g_framebuffer, eye.width, eye.height,
+                    static_cast<int>(eye_index), environment_format,
+                    tan_left, tan_right, tan_down, tan_up, orientation,
+                    flat_world_orientation, flat_world_locked, false, 0,
+                    0.0f, 0.0f, 90.0f, false);
+            }
+
             if (manga_scene_renderer_is_enabled())
             {
-
                 rendered = manga_scene_renderer_render_openxr_eye(
                     eye.width, eye.height, eye_position, orientation,
                     g_image_world_position, g_image_world_orientation,
                     tan_left, tan_right, tan_down, tan_up,
-                    g_alpha_blend_enabled);
+                    g_alpha_blend_enabled, environment_underlay_rendered);
             }
             if (!rendered)
             {
@@ -1795,7 +3092,7 @@ namespace
                     eye.width, eye.height, eye_position, orientation,
                     g_image_world_position, g_image_world_orientation,
                     tan_left, tan_right, tan_down, tan_up,
-                    g_image_zoom_scale, g_alpha_blend_enabled);
+                    g_image_zoom_scale, g_alpha_blend_enabled, environment_underlay_rendered);
             }
         }
         if (!rendered)
@@ -1807,9 +3104,20 @@ namespace
                 std::tan(view.fov.angleLeft), std::tan(view.fov.angleRight),
                 std::tan(view.fov.angleDown), std::tan(view.fov.angleUp), orientation,
                 flat_world_orientation, flat_world_locked,
-                g_alpha_blend_enabled,
-                g_video_view_yaw, g_video_view_pitch, g_video_view_fov);
+                g_alpha_blend_enabled, environment_background_texture,
+                steamvr_background ? 0.0f : g_video_view_yaw,
+                steamvr_background ? 0.0f : g_video_view_pitch,
+                steamvr_background ? 90.0f : g_video_view_fov);
         }
+        if (controller_models_should_render())
+        {
+            g_gl.bind_framebuffer(GL_FRAMEBUFFER, g_framebuffer);
+            g_gl.framebuffer_texture_2d(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+            draw_projection_ui_surfaces(eye, view);
+            draw_controller_models_in_projection(eye, eye_index, view);
+        }
+        draw_controller_pointer_rays(eye, view);
+        draw_manual_control_cylinder(eye, view);
         end_eye_gpu_timing(eye_index, gpu_timing_started);
 
         XrSwapchainImageReleaseInfo release_info{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
@@ -1847,6 +3155,11 @@ bool vr_session_initialize(void)
         return false;
     }
 
+    if (!create_controller_depth_buffers())
+    {
+        app_log("openxr", "Controller depth buffers unavailable; rendering controller models without depth testing");
+    }
+    vr_controller_models_initialize(g_instance, g_session, g_space, g_hand_paths.data());
     initialize_gpu_timing();
     set_status("OpenXR initialized. Waiting for SteamVR to make the headset session ready.");
 
@@ -2048,6 +3361,7 @@ bool vr_session_panel_begin(int width, int height)
         g_panel = EyeSwapchain();
         g_panel_has_image = false;
         g_panel_texture_dimensions_logged = false;
+        g_panel_projection_texture_valid = false;
     }
 
     if (g_panel.handle == XR_NULL_HANDLE)
@@ -2119,6 +3433,7 @@ bool vr_session_panel_begin(int width, int height)
         return false;
     }
     g_panel_acquired = true;
+    g_panel.acquired_image_index = image_index;
 
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &g_panel_prev_read_fb);
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &g_panel_prev_draw_fb);
@@ -2173,6 +3488,11 @@ void vr_session_panel_end(void)
         return;
     }
 
+    const bool projection_texture_ready = controller_models_should_render() &&
+        copy_acquired_surface_to_projection_texture(g_panel, g_panel.acquired_image_index,
+            g_panel_projection_texture, g_panel_projection_texture_width,
+            g_panel_projection_texture_height);
+
     if (g_panel_prev_scissor) { glEnable(GL_SCISSOR_TEST); }
     if (g_panel_prev_srgb) { glEnable(GL_FRAMEBUFFER_SRGB); }
     glViewport(g_panel_prev_viewport[0], g_panel_prev_viewport[1],
@@ -2184,7 +3504,13 @@ void vr_session_panel_end(void)
     if (xr_ok(xrReleaseSwapchainImage(g_panel.handle, &release_info), "xrReleaseSwapchainImage(panel)"))
     {
 
+        g_panel.last_released_image_index = g_panel.acquired_image_index;
         g_panel_has_image = true;
+        g_panel_projection_texture_valid = projection_texture_ready;
+    }
+    else
+    {
+        g_panel_projection_texture_valid = false;
     }
 
     g_panel_acquired = false;
@@ -2208,6 +3534,7 @@ bool vr_session_keyboard_begin(int width, int height)
         g_keyboard = EyeSwapchain();
         g_keyboard_has_image = false;
         g_keyboard_texture_dimensions_logged = false;
+        g_keyboard_projection_texture_valid = false;
     }
 
     if (g_keyboard.handle == XR_NULL_HANDLE)
@@ -2279,6 +3606,7 @@ bool vr_session_keyboard_begin(int width, int height)
         return false;
     }
     g_keyboard_acquired = true;
+    g_keyboard.acquired_image_index = image_index;
 
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &g_keyboard_prev_read_fb);
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &g_keyboard_prev_draw_fb);
@@ -2333,6 +3661,11 @@ void vr_session_keyboard_end(void)
         return;
     }
 
+    const bool projection_texture_ready = controller_models_should_render() &&
+        copy_acquired_surface_to_projection_texture(g_keyboard, g_keyboard.acquired_image_index,
+            g_keyboard_projection_texture, g_keyboard_projection_texture_width,
+            g_keyboard_projection_texture_height);
+
     if (g_keyboard_prev_scissor) { glEnable(GL_SCISSOR_TEST); }
     if (g_keyboard_prev_srgb) { glEnable(GL_FRAMEBUFFER_SRGB); }
     glViewport(g_keyboard_prev_viewport[0], g_keyboard_prev_viewport[1],
@@ -2344,10 +3677,44 @@ void vr_session_keyboard_end(void)
     if (xr_ok(xrReleaseSwapchainImage(g_keyboard.handle, &release_info), "xrReleaseSwapchainImage(keyboard)"))
     {
 
+        g_keyboard.last_released_image_index = g_keyboard.acquired_image_index;
         g_keyboard_has_image = true;
+        g_keyboard_projection_texture_valid = projection_texture_ready;
+    }
+    else
+    {
+        g_keyboard_projection_texture_valid = false;
     }
 
     g_keyboard_acquired = false;
+}
+
+void vr_session_set_manual_control_scene_active(bool active)
+{
+
+    g_manual_control_scene_active = active;
+}
+
+void vr_session_set_manual_control_hand(int hand)
+{
+
+    g_manual_control_hand = hand >= 0 && hand < 2 ? hand : -1;
+    vr_controller_models_set_manual_hand(g_manual_control_hand);
+}
+
+void vr_session_set_manual_control_cylinder(bool visible, const float position[3],
+                                            const float orientation_xyzw[4])
+{
+
+    g_manual_cylinder_visible = visible && position && orientation_xyzw;
+    if (!g_manual_cylinder_visible)
+    {
+
+        return;
+    }
+    g_manual_cylinder_pose.position = {position[0], position[1], position[2]};
+    g_manual_cylinder_pose.orientation = {orientation_xyzw[0], orientation_xyzw[1],
+                                          orientation_xyzw[2], orientation_xyzw[3]};
 }
 
 void vr_session_set_video_view(float yaw_degrees, float pitch_degrees, float camera_fov_degrees)
@@ -2512,6 +3879,31 @@ void vr_session_render_frame(unsigned int source_texture,
 
     collect_gpu_timing_results();
 
+    const bool has_media_source = source_texture != 0 && source_width > 0 && source_height > 0;
+    const bool steamvr_background_available = !g_alpha_blend_enabled && load_steamvr_background_texture();
+    const bool steamvr_background_active = !has_media_source && steamvr_background_available;
+    const unsigned int media_environment_background_texture =
+        has_media_source && steamvr_background_available &&
+        (image_source || format.projection == VrProjection::Perspective)
+            ? g_steamvr_background_texture : 0;
+    const unsigned int render_texture = steamvr_background_active
+        ? g_steamvr_background_texture : source_texture;
+    const int render_width = steamvr_background_active
+        ? g_steamvr_background_width : source_width;
+    const int render_height = steamvr_background_active
+        ? g_steamvr_background_height : source_height;
+    VideoFormat render_format = format;
+    if (steamvr_background_active)
+    {
+        render_format.projection = VrProjection::Equirectangular;
+        render_format.stereo = VrStereo::Mono;
+        render_format.aspect = VrAspect::Auto;
+        render_format.fov_degrees = 360;
+        render_format.pixel_aspect_ratio = 1.0;
+        render_format.stereo_horizontal_offset = 0.0;
+        render_format.stereo_swap_eyes = false;
+    }
+
     XrFrameWaitInfo wait_info{XR_TYPE_FRAME_WAIT_INFO};
     XrFrameState frame_state{XR_TYPE_FRAME_STATE};
 
@@ -2558,12 +3950,16 @@ void vr_session_render_frame(unsigned int source_texture,
     }
 
     sample_controller_actions(frame_state.predictedDisplayTime);
+    vr_controller_models_update(g_space, frame_state.predictedDisplayTime,
+                                g_controller_actions_synced);
 
     std::array<XrCompositionLayerProjectionView, 2> projection_views = {};
     bool have_projection_layer = false;
 
     if (frame_state.shouldRender &&
-        ((source_texture != 0 && source_width > 0 && source_height > 0) || g_alpha_blend_enabled))
+        (has_media_source || steamvr_background_active || g_alpha_blend_enabled ||
+         g_manual_control_scene_active || g_manual_cylinder_visible ||
+         g_panel_visible || g_keyboard_visible))
     {
 
         XrViewState view_state{XR_TYPE_VIEW_STATE};
@@ -2597,8 +3993,10 @@ void vr_session_render_frame(unsigned int source_texture,
             {
 
                 const auto eye_cpu_start = std::chrono::steady_clock::now();
-                const bool eye_rendered = render_eye(eye_index, views[eye_index], source_texture,
-                                                     source_width, source_height, format, image_source);
+                const bool eye_rendered = render_eye(eye_index, views[eye_index], render_texture,
+                                                     render_width, render_height, render_format,
+                                                     image_source, steamvr_background_active,
+                                                     media_environment_background_texture);
                 g_eye_cpu_stats[eye_index].add(std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - eye_cpu_start).count());
                 if (!eye_rendered)
@@ -2645,7 +4043,7 @@ void vr_session_render_frame(unsigned int source_texture,
     projection_layer.viewCount = static_cast<uint32_t>(projection_views.size());
     projection_layer.views = projection_views.data();
 
-    const XrCompositionLayerBaseHeader* layers[3] = {};
+    const XrCompositionLayerBaseHeader* layers[6] = {};
     uint32_t layer_count = 0;
     if (have_projection_layer)
     {
@@ -2653,9 +4051,13 @@ void vr_session_render_frame(unsigned int source_texture,
         layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection_layer);
     }
 
+    const bool panel_in_projection = controller_models_should_render() &&
+        g_panel_projection_texture_valid;
+    const bool keyboard_in_projection = controller_models_should_render() &&
+        g_keyboard_projection_texture_valid;
     XrCompositionLayerQuad panel_layer{XR_TYPE_COMPOSITION_LAYER_QUAD};
-    if (frame_state.shouldRender && g_panel_visible && g_panel_has_image && !g_panel_acquired &&
-        g_panel.handle != XR_NULL_HANDLE)
+    if (frame_state.shouldRender && !panel_in_projection && g_panel_visible &&
+        g_panel_has_image && !g_panel_acquired && g_panel.handle != XR_NULL_HANDLE)
     {
 
         panel_layer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
@@ -2671,8 +4073,8 @@ void vr_session_render_frame(unsigned int source_texture,
     }
 
     XrCompositionLayerQuad keyboard_layer{XR_TYPE_COMPOSITION_LAYER_QUAD};
-    if (frame_state.shouldRender && g_keyboard_visible && g_keyboard_has_image && !g_keyboard_acquired &&
-        g_keyboard.handle != XR_NULL_HANDLE)
+    if (frame_state.shouldRender && !keyboard_in_projection && g_keyboard_visible &&
+        g_keyboard_has_image && !g_keyboard_acquired && g_keyboard.handle != XR_NULL_HANDLE)
     {
 
         keyboard_layer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
@@ -2841,6 +4243,18 @@ void vr_session_set_image_zoom(float)
 }
 
 void vr_session_set_flat_perspective_world_orientation(const float*, bool)
+{
+}
+
+void vr_session_set_manual_control_scene_active(bool)
+{
+}
+
+void vr_session_set_manual_control_hand(int)
+{
+}
+
+void vr_session_set_manual_control_cylinder(bool, const float*, const float*)
 {
 }
 

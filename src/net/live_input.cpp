@@ -65,6 +65,8 @@ namespace
     std::atomic<bool> g_accept_callbacks{false};
     std::atomic<bool> g_connected{false};
     std::atomic<bool> g_active{false};
+    std::atomic<bool> g_manual_override_active{false};
+    std::mutex g_device_output_mutex;
     std::atomic<bool> g_keon_connected{false};
     std::atomic<int> g_position{100};
     std::atomic<int> g_target_position{100};
@@ -74,7 +76,8 @@ namespace
     void enqueue_event(Event event)
     {
 
-        if (!g_accept_callbacks.load())
+        if (!g_accept_callbacks.load() ||
+            (event.type == Event::Type::Linear && g_manual_override_active.load()))
         {
 
             return;
@@ -84,7 +87,8 @@ namespace
 
             std::lock_guard<std::mutex> lock(g_mutex);
 
-            if (!g_accept_callbacks.load())
+            if (!g_accept_callbacks.load() ||
+                (event.type == Event::Type::Linear && g_manual_override_active.load()))
             {
 
                 return;
@@ -177,6 +181,8 @@ namespace
                                 Clock::time_point& last_command_time,
                                 bool& logged_missing_keon)
     {
+
+        if (g_manual_override_active.load()) return;
 
         const int target = position_from_normalized(event.position);
         const int original_duration = std::clamp(event.duration_ms, 1, 60000);
@@ -282,6 +288,21 @@ namespace
                 events.swap(g_events);
             }
 
+            std::lock_guard<std::mutex> output_lock(g_device_output_mutex);
+            if (g_manual_override_active.load())
+            {
+
+                if (active || g_active.load())
+                {
+
+                    deactivate_live_input(active, "VR manual mode took ownership");
+                }
+                active = false;
+                last_command_time = Clock::time_point::min();
+                logged_missing_keon = false;
+                g_active.store(false);
+            }
+
             for (const Event& event : events)
             {
 
@@ -294,7 +315,7 @@ namespace
                     break;
 
                 case Event::Type::Linear:
-                    if (!g_running.load())
+                    if (!g_running.load() || g_manual_override_active.load())
                     {
 
                         break;
@@ -309,7 +330,11 @@ namespace
                     break;
 
                 case Event::Type::Stop:
-                    deactivate_live_input(active, "site sent StopDeviceCmd / StopAllDevices");
+                    if (!g_manual_override_active.load())
+                    {
+
+                        deactivate_live_input(active, "site sent StopDeviceCmd / StopAllDevices");
+                    }
                     active = false;
                     last_command_time = Clock::time_point::min();
                     logged_missing_keon = false;
@@ -317,7 +342,11 @@ namespace
 
                 case Event::Type::Disconnected:
                     g_connected.store(false);
-                    deactivate_live_input(active, "Buttplug client disconnected");
+                    if (!g_manual_override_active.load())
+                    {
+
+                        deactivate_live_input(active, "Buttplug client disconnected");
+                    }
                     active = false;
                     last_command_time = Clock::time_point::min();
                     logged_missing_keon = false;
@@ -332,7 +361,21 @@ namespace
             }
 
             const Clock::time_point now = Clock::now();
-            if (active && !ble_is_connected())
+            if (g_manual_override_active.load())
+            {
+
+                if (active || g_active.load())
+                {
+
+                    deactivate_live_input(active, "VR manual mode took ownership");
+                }
+                active = false;
+                last_command_time = Clock::time_point::min();
+                logged_missing_keon = false;
+                g_active.store(false);
+                g_keon_connected.store(ble_is_connected() != 0);
+            }
+            else if (active && !ble_is_connected())
             {
 
                 deactivate_live_input(active, "Keon 2 disconnected during live control");
@@ -371,7 +414,11 @@ namespace
             }
         }
 
-        deactivate_live_input(active, "live position worker shutdown");
+        {
+
+            std::lock_guard<std::mutex> output_lock(g_device_output_mutex);
+            deactivate_live_input(active, "live position worker shutdown");
+        }
         g_connected.store(false);
 
         app_log("live", "Live position worker stopped");
@@ -392,6 +439,7 @@ namespace live_input
         g_events.clear();
         g_connected.store(false);
         g_active.store(false);
+        g_manual_override_active.store(false);
         g_keon_connected.store(ble_is_connected() != 0);
         g_position.store(100);
         g_target_position.store(100);
@@ -470,6 +518,7 @@ namespace live_input
 
         g_connected.store(false);
         g_active.store(false);
+        g_manual_override_active.store(false);
     }
 
     Status get_status()
@@ -490,6 +539,37 @@ namespace live_input
     {
 
         return g_active.load();
+    }
+
+    void set_manual_override_active(bool active)
+    {
+
+        const bool previous = g_manual_override_active.exchange(active);
+        if (previous == active) return;
+
+        if (active)
+        {
+
+            {
+
+                std::lock_guard<std::mutex> lock(g_mutex);
+                g_events.erase(std::remove_if(g_events.begin(), g_events.end(), [](const Event& event)
+                {
+
+                    return event.type == Event::Type::Linear;
+                }), g_events.end());
+            }
+
+            std::lock_guard<std::mutex> output_lock(g_device_output_mutex);
+            if (g_active.exchange(false))
+            {
+
+                keon2_hold();
+                report_aux_position(100);
+                script_playback_set_live_input_active(false);
+                app_log("live", "Buttplug position control yielded to VR manual mode");
+            }
+        }
     }
 
     void set_latency_trim_ms(int milliseconds)

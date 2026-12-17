@@ -45,6 +45,10 @@
  *   active, the media-clock worker stops publishing Keon clock updates and the
  *   associated PowerBlow/PowerShot reference positions. Releasing live control
  *   forces the next media update to resynchronize to the player's current time.
+ * script_playback_set_manual_control_active(active)
+ *   Gives VR manual mode exclusive priority over Funscript clock updates and
+ *   PowerShot video-analysis output until manual mode is deselected. Grip release
+ *   does not release this ownership; deselection resynchronizes to current media time.
  *
  * IMPORTANT BEHAVIOR
  * ------------------
@@ -68,5 +72,6 @@ const char* script_playback_status(void);
 
 void script_playback_set_live_input_active(bool active);
 bool script_playback_live_input_active(void);
+void script_playback_set_manual_control_active(bool active);
 
 #endif

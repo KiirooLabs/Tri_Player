@@ -792,7 +792,8 @@ namespace
                                    float tan_down,
                                    float tan_up,
                                    float flat_zoom_scale,
-                                   bool alpha_blend_enabled)
+                                   bool alpha_blend_enabled,
+                                   bool preserve_existing_content)
     {
 
         if ((layered_scene && (!g_scene.loaded || !g_scene.enabled)) ||
@@ -842,8 +843,11 @@ namespace
         glDisable(GL_CULL_FACE);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glViewport(0, 0, output_width, output_height);
-        glClearColor(0.0f, 0.0f, 0.0f, alpha_blend_enabled ? 0.0f : 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
+        if (!preserve_existing_content)
+        {
+            glClearColor(0.0f, 0.0f, 0.0f, alpha_blend_enabled ? 0.0f : 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+        }
 
         if (alpha_blend_enabled)
         {
@@ -967,7 +971,8 @@ bool manga_scene_renderer_render_openxr_eye(int output_width,
                                              float tan_right,
                                              float tan_down,
                                              float tan_up,
-                                             bool alpha_blend_enabled)
+                                             bool alpha_blend_enabled,
+                                             bool preserve_existing_content)
 {
 
     return render_openxr_image_plane(true, 0, 0, 0,
@@ -975,7 +980,7 @@ bool manga_scene_renderer_render_openxr_eye(int output_width,
                                      eye_position, eye_orientation_xyzw,
                                      anchor_position, anchor_orientation_xyzw,
                                      tan_left, tan_right, tan_down, tan_up,
-                                     1.0f, alpha_blend_enabled);
+                                     1.0f, alpha_blend_enabled, preserve_existing_content);
 }
 
 bool manga_scene_renderer_render_flat_openxr_eye(unsigned int source_texture,
@@ -992,7 +997,8 @@ bool manga_scene_renderer_render_flat_openxr_eye(unsigned int source_texture,
                                                   float tan_down,
                                                   float tan_up,
                                                   float zoom_scale,
-                                                  bool alpha_blend_enabled)
+                                                  bool alpha_blend_enabled,
+                                                  bool preserve_existing_content)
 {
 
     return render_openxr_image_plane(false, source_texture, source_width, source_height,
@@ -1000,5 +1006,5 @@ bool manga_scene_renderer_render_flat_openxr_eye(unsigned int source_texture,
                                      eye_position, eye_orientation_xyzw,
                                      anchor_position, anchor_orientation_xyzw,
                                      tan_left, tan_right, tan_down, tan_up,
-                                     zoom_scale, alpha_blend_enabled);
+                                     zoom_scale, alpha_blend_enabled, preserve_existing_content);
 }

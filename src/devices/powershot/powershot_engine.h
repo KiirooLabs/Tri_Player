@@ -34,8 +34,9 @@
  * MOTOR CONTROL PATHS
  * -------------------
  * powershot_set_motors(motor1, motor2)
- *   Direct/manual 0..100 levels for each motor. Selecting this path clears the other
- *   automatic modes so two sources cannot overwrite each other.
+ *   Direct/manual 0..100 levels for each motor, scaled by the shared maximum-intensity
+ *   ceiling. Selecting this path clears the other automatic modes so two sources
+ *   cannot overwrite each other.
  *
  * powershot_set_video_motors(motor1_enabled, motor2_enabled)
  *   Selects which motor(s) are driven by the current video-analysis result. The
@@ -56,8 +57,8 @@
  *   intensity ceiling. It is separate from video analysis and funscript mode.
  *
  * powershot_set_max_intensity(intensity)
- *   Sets the common 0..100 output ceiling for the automatic/video/script/Browser
- *   paths. The ceiling is applied within the engine whenever the active source changes.
+ *   Sets the common 0..100 output ceiling for all motor-control paths. The ceiling
+ *   is applied within the engine whenever a new motor command is published.
  *
  * powershot_get_status(out)
  *   Copies current state for the Devices UI and diagnostics.

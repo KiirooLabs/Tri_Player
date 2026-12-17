@@ -52,6 +52,8 @@ namespace
     std::thread g_playback_thread;
     std::atomic<bool> g_playback_stop = false;
     std::atomic<bool> g_live_input_active = false;
+    std::atomic<bool> g_manual_control_active = false;
+    std::mutex g_device_output_mutex;
 
     struct AnalysisFrame
     {
@@ -189,7 +191,7 @@ namespace
     void process_analysis_frame(const AnalysisFrame& frame)
     {
 
-        if (script_playback_live_input_active())
+        if (script_playback_live_input_active() || g_manual_control_active.load())
         {
 
             g_last_ps_motor1 = g_last_ps_motor2 = -1;
@@ -354,7 +356,15 @@ namespace
             g_last_ps_motor2 = motor2;
         }
 
-        powershot_set_video_motors(motor1, motor2);
+        {
+
+            std::lock_guard<std::mutex> output_lock(g_device_output_mutex);
+            if (!g_live_input_active.load() && !g_manual_control_active.load() && powershot_is_connected())
+            {
+
+                powershot_set_video_motors(motor1, motor2);
+            }
+        }
     }
 
     void request_analysis_off(void)
@@ -414,10 +424,14 @@ namespace
             if (turn_off)
             {
 
-                if (powershot_is_connected())
                 {
 
-                    powershot_set_video_motors(0, 0);
+                    std::lock_guard<std::mutex> output_lock(g_device_output_mutex);
+                    if (!g_live_input_active.load() && !g_manual_control_active.load() && powershot_is_connected())
+                    {
+
+                        powershot_set_video_motors(0, 0);
+                    }
                 }
 
                 g_last_ps_motor1 = 0;
@@ -476,12 +490,13 @@ namespace
             const bool video_playing = media.loaded && !media.paused;
             const bool script_playing = video_playing;
 
-            if (!g_live_input_active.load())
+            if (!g_live_input_active.load() && !g_manual_control_active.load())
             {
 
                 std::lock_guard<std::mutex> lock(g_script_mutex);
+                std::lock_guard<std::mutex> output_lock(g_device_output_mutex);
 
-                if (!g_live_input_active.load())
+                if (!g_live_input_active.load() && !g_manual_control_active.load())
                 {
 
                     const bool media_position_changed = media_ms != g_previous_media_ms;
@@ -540,12 +555,17 @@ namespace
         g_previous_playing = false;
         g_previous_media_ms = -1;
 
-        if (!g_live_input_active.load())
+        if (!g_live_input_active.load() && !g_manual_control_active.load())
         {
 
-            keon2_clock(0, 0);
-            powerblow_set_keon_position(100);
-            powershot_set_keon_position(100);
+            std::lock_guard<std::mutex> output_lock(g_device_output_mutex);
+            if (!g_live_input_active.load() && !g_manual_control_active.load())
+            {
+
+                keon2_clock(0, 0);
+                powerblow_set_keon_position(100);
+                powershot_set_keon_position(100);
+            }
         }
     }
 
@@ -563,6 +583,7 @@ bool script_playback_initialize(void)
     g_playback_stop = false;
     g_analysis_stop = false;
     g_live_input_active.store(false);
+    g_manual_control_active.store(false);
 
     try
     {
@@ -732,7 +753,7 @@ void script_playback_update_analysis(void)
         s_powershot_was_connected = powershot_connected;
     }
 
-    if (!media.loaded || media.paused || script_playback_live_input_active())
+    if (!media.loaded || media.paused || script_playback_live_input_active() || g_manual_control_active.load())
     {
 
         request_analysis_off();
@@ -857,6 +878,7 @@ void script_playback_shutdown(void)
     }
 
     g_live_input_active.store(false);
+    g_manual_control_active.store(false);
     powershot_set_video_motors(0, 0);
     std::snprintf(g_status, sizeof(g_status), "No script loaded");
 }
@@ -865,8 +887,43 @@ void script_playback_set_live_input_active(bool active)
 {
 
     const bool previous = g_live_input_active.exchange(active);
+    if (previous == active) return;
+
+    {
+
+        std::lock_guard<std::mutex> output_lock(g_device_output_mutex);
+    }
 
     if (previous && !active)
+    {
+
+        std::lock_guard<std::mutex> lock(g_script_mutex);
+        g_previous_media_ms = -1;
+    }
+    if (active)
+    {
+
+        request_analysis_off();
+    }
+}
+
+void script_playback_set_manual_control_active(bool active)
+{
+
+    const bool previous = g_manual_control_active.exchange(active);
+    if (previous == active) return;
+
+    {
+
+        std::lock_guard<std::mutex> output_lock(g_device_output_mutex);
+    }
+
+    if (active)
+    {
+
+        request_analysis_off();
+    }
+    else
     {
 
         std::lock_guard<std::mutex> lock(g_script_mutex);

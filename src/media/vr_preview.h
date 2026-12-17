@@ -121,9 +121,11 @@ bool vr_preview_render_openxr_eye(unsigned int source_texture,
                                   const float flat_world_orientation_xyzw[4],
                                   bool flat_world_locked,
                                   bool alpha_blend_enabled,
+                                  unsigned int environment_background_texture,
                                   float yaw_degrees,
                                   float pitch_degrees,
-                                  float camera_fov_degrees);
+                                  float camera_fov_degrees,
+                                  bool update_source_history = true);
 
 void vr_preview_shutdown(void);
 

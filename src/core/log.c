@@ -39,6 +39,9 @@ void app_log_init(const char *path)
         wcscpy_s(g_path, sizeof g_path / sizeof g_path[0], L"tri_player.log");
     }
 
+    FILE *f = _wfopen(g_path, L"w");
+    if (f) fclose(f);
+
     g_head = g_tail = 0;
 
     InterlockedExchange(&g_enabled, 0);

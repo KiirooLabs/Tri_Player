@@ -190,6 +190,8 @@ namespace
         GLint flat_world_orientation = -1;
         GLint flat_world_locked = -1;
         GLint alpha_blend = -1;
+        GLint environment_background = -1;
+        GLint environment_background_enabled = -1;
         GLint chroma_key_enabled = -1;
         GLint sampling_cursor_uv = -1;
         GLint sampling_cursor_active = -1;
@@ -294,6 +296,8 @@ namespace
     uniform vec4 u_flat_world_orientation;
     uniform int u_flat_world_locked;
     uniform int u_alpha_blend;
+    uniform sampler2D u_environment_background;
+    uniform int u_environment_background_enabled;
     uniform int u_chroma_key_enabled;
     uniform vec2 u_sampling_cursor_uv;
     uniform int u_sampling_cursor_active;
@@ -368,6 +372,16 @@ namespace
         return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
     }
 
+    vec4 sample_environment_background(vec3 direction)
+    {
+
+        direction = normalize(direction);
+        float longitude = atan(direction.x, -direction.z);
+        float latitude = asin(clamp(direction.y, -1.0, 1.0));
+        vec2 uv = vec2(longitude / (2.0 * PI) + 0.5, 0.5 - latitude / PI);
+        return texture(u_environment_background, uv);
+    }
+
     vec3 apply_equirectangular_zoom(vec3 direction, float zoom_scale)
     {
 
@@ -396,6 +410,7 @@ namespace
             : vec2(eye == 0 ? screen.x * 2.0 : (screen.x - 0.5) * 2.0, screen.y);
 
         vec3 ray;
+        vec3 environment_ray = vec3(0.0, 0.0, -1.0);
 
         float flat_screen_zoom_scale = 1.0;
 
@@ -410,6 +425,7 @@ namespace
             float zoom_scale = tan(radians(clamp(u_camera_fov, 35.0, 120.0)) * 0.5) / tan(radians(90.0) * 0.5);
             vec2 frustum_xy = vec2(mix(u_xr_frustum.x, u_xr_frustum.y, local_uv.x),
                                 mix(u_xr_frustum.z, u_xr_frustum.w, local_uv.y));
+            environment_ray = quat_rotate(u_view_orientation, normalize(vec3(frustum_xy, -1.0)));
 
             if (flat_world_lock_active)
             {
@@ -604,8 +620,16 @@ namespace
         if (!valid || any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0))))
         {
 
-            frag_color = vec4(0.0, 0.0, 0.0,
-                            (u_xr_view != 0 && u_alpha_blend != 0) ? 0.0 : 1.0);
+            if (u_xr_view != 0 && u_environment_background_enabled != 0)
+            {
+                vec4 background_pixel = sample_environment_background(environment_ray);
+                frag_color = vec4(background_pixel.rgb, 1.0);
+            }
+            else
+            {
+                frag_color = vec4(0.0, 0.0, 0.0,
+                                (u_xr_view != 0 && u_alpha_blend != 0) ? 0.0 : 1.0);
+            }
             return;
         }
 
@@ -653,8 +677,16 @@ namespace
         {
 
             // Shifted SBS regions outside the source eye are empty, not edge pixels.
-            frag_color = vec4(0.0, 0.0, 0.0,
-                            (u_xr_view != 0 && u_alpha_blend != 0) ? 0.0 : 1.0);
+            if (u_xr_view != 0 && u_environment_background_enabled != 0)
+            {
+                vec4 background_pixel = sample_environment_background(environment_ray);
+                frag_color = vec4(background_pixel.rgb, 1.0);
+            }
+            else
+            {
+                frag_color = vec4(0.0, 0.0, 0.0,
+                                (u_xr_view != 0 && u_alpha_blend != 0) ? 0.0 : 1.0);
+            }
             return;
         }
 
@@ -1032,6 +1064,8 @@ namespace
         g_uniforms.flat_world_orientation = g_gl.get_uniform_location(g_program, "u_flat_world_orientation");
         g_uniforms.flat_world_locked = g_gl.get_uniform_location(g_program, "u_flat_world_locked");
         g_uniforms.alpha_blend = g_gl.get_uniform_location(g_program, "u_alpha_blend");
+        g_uniforms.environment_background = g_gl.get_uniform_location(g_program, "u_environment_background");
+        g_uniforms.environment_background_enabled = g_gl.get_uniform_location(g_program, "u_environment_background_enabled");
         g_uniforms.chroma_key_enabled = g_gl.get_uniform_location(g_program, "u_chroma_key_enabled");
         g_uniforms.sampling_cursor_uv = g_gl.get_uniform_location(g_program, "u_sampling_cursor_uv");
         g_uniforms.sampling_cursor_active = g_gl.get_uniform_location(g_program, "u_sampling_cursor_active");
@@ -1961,9 +1995,11 @@ bool vr_preview_render_openxr_eye(unsigned int source_texture,
                                   const float flat_world_orientation_xyzw[4],
                                   bool flat_world_locked,
                                   bool alpha_blend_enabled,
+                                  unsigned int environment_background_texture,
                                   float yaw_degrees,
                                   float pitch_degrees,
-                                  float camera_fov_degrees)
+                                  float camera_fov_degrees,
+                                  bool update_source_history)
 {
 
     if (!source_texture || !target_framebuffer || source_width <= 0 || source_height <= 0 ||
@@ -1974,10 +2010,13 @@ bool vr_preview_render_openxr_eye(unsigned int source_texture,
         return false;
     }
 
-    g_last_source_texture = source_texture;
-    g_last_source_width = source_width;
-    g_last_source_height = source_height;
-    g_last_source_format = format;
+    if (update_source_history)
+    {
+        g_last_source_texture = source_texture;
+        g_last_source_width = source_width;
+        g_last_source_height = source_height;
+        g_last_source_format = format;
+    }
 
     const bool key_mask_ready = alpha_blend_enabled && g_chroma_key_settings.chroma_key_enabled &&
         g_chroma_key_settings.edge_connected &&
@@ -1990,6 +2029,7 @@ bool vr_preview_render_openxr_eye(unsigned int source_texture,
     GLint previous_active_texture = 0;
     GLint previous_texture0 = 0;
     GLint previous_texture1 = 0;
+    GLint previous_texture2 = 0;
     GLint previous_vao = 0;
     GLboolean previous_color_mask[4] = {GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
     GLfloat previous_clear_color[4] = {};
@@ -2006,6 +2046,8 @@ bool vr_preview_render_openxr_eye(unsigned int source_texture,
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous_texture0);
     g_gl.active_texture(GL_TEXTURE0 + 1);
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous_texture1);
+    g_gl.active_texture(GL_TEXTURE0 + 2);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous_texture2);
     g_gl.active_texture(GL_TEXTURE0);
 
     const GLboolean blend_was_enabled = glIsEnabled(GL_BLEND);
@@ -2029,6 +2071,8 @@ bool vr_preview_render_openxr_eye(unsigned int source_texture,
     glBindTexture(GL_TEXTURE_2D, source_texture);
     g_gl.active_texture(GL_TEXTURE0 + 1);
     glBindTexture(GL_TEXTURE_2D, key_mask_ready ? g_key_mask_textures[g_key_mask_texture_index] : 0);
+    g_gl.active_texture(GL_TEXTURE0 + 2);
+    glBindTexture(GL_TEXTURE_2D, environment_background_texture);
     g_gl.active_texture(GL_TEXTURE0);
     g_gl.uniform_1i(g_uniforms.source, 0);
     g_gl.uniform_1i(g_uniforms.key_mask, 1);
@@ -2070,8 +2114,11 @@ bool vr_preview_render_openxr_eye(unsigned int source_texture,
                     flat_world_orientation_xyzw[2], flat_world_orientation_xyzw[3]);
     g_gl.uniform_1i(g_uniforms.flat_world_locked, flat_world_locked ? 1 : 0);
     g_gl.uniform_1i(g_uniforms.alpha_blend, alpha_blend_enabled ? 1 : 0);
+    g_gl.uniform_1i(g_uniforms.environment_background, 2);
+    g_gl.uniform_1i(g_uniforms.environment_background_enabled,
+                    environment_background_texture != 0 ? 1 : 0);
     g_gl.uniform_1i(g_uniforms.chroma_key_enabled,
-                    g_chroma_key_settings.chroma_key_enabled ? 1 : 0);
+                    alpha_blend_enabled && g_chroma_key_settings.chroma_key_enabled ? 1 : 0);
     g_gl.uniform_2f(g_uniforms.sampling_cursor_uv,
                     g_color_sampling_cursor_uv[0], g_color_sampling_cursor_uv[1]);
     g_gl.uniform_1i(g_uniforms.sampling_cursor_active,
@@ -2102,6 +2149,8 @@ bool vr_preview_render_openxr_eye(unsigned int source_texture,
     glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous_texture0));
     g_gl.active_texture(GL_TEXTURE0 + 1);
     glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous_texture1));
+    g_gl.active_texture(GL_TEXTURE0 + 2);
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous_texture2));
     g_gl.active_texture(GL_TEXTURE0);
     g_gl.bind_vertex_array(static_cast<GLuint>(previous_vao));
     g_gl.use_program(static_cast<GLuint>(previous_program));

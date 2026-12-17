@@ -159,6 +159,7 @@ add_executable(Tri_Player
     src/media/thumbnail_video_analysis.cpp
     src/media/vr_preview.cpp
     src/media/vr_session.cpp
+    src/media/vr_controller_models.cpp
     src/ui/ui_desktop.cpp
     src/ui/devices_window.cpp
     src/browser/browser_view.cpp

@@ -30,11 +30,11 @@
  *
  * CONTROLLER / HEAD INPUT
  * -----------------------
- * VrControllerInputState stores an aim pose, trigger state/value, and horizontal
- * and vertical thumbstick values for one controller. VrSessionInputState contains left/right
- * snapshots and their toggle button states. Thumbstick-click edges are exposed through
- * vr_session_consume_zoom_reset() as one-shot events. Pose positions/quaternions are in
- * OpenXR LOCAL space; quaternion order is x/y/z/w.
+ * VrControllerInputState stores the controller aim pose, physical grip pose, trigger,
+ * manual-control selection button, squeeze/grip state, and thumbstick values for one
+ * controller. VrSessionInputState contains left/right snapshots and panel-toggle states.
+ * Thumbstick-click edges are exposed through vr_session_consume_zoom_reset() as one-shot
+ * events. Pose positions/quaternions are in OpenXR LOCAL space; quaternion order is x/y/z/w.
  *
  * vr_session_get_input_state(state) copies the latest sampled action state.
  * vr_session_consume_panel_toggle() consumes one pending edge-triggered panel-toggle
@@ -99,8 +99,16 @@ struct VrControllerInputState
     bool aim_pose_valid = false;
     float aim_position[3] = {0.0f, 0.0f, 0.0f};
     float aim_orientation[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    bool grip_pose_valid = false;
+    float grip_position[3] = {0.0f, 0.0f, 0.0f};
+    float grip_orientation[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     bool trigger_down = false;
     float trigger_value = 0.0f;
+    bool trigger_touch_active = false;
+    bool trigger_touched = false;
+    bool manual_toggle_down = false;
+    bool grip_down = false;
+    float grip_value = 0.0f;
     float thumbstick_x = 0.0f;
     float thumbstick_y = 0.0f;
 };
@@ -128,6 +136,10 @@ void vr_session_set_panel(bool visible, const float position[3], const float ori
                           float width_m, float height_m);
 void vr_session_set_keyboard(bool visible, const float position[3], const float orientation_xyzw[4],
                              float width_m, float height_m);
+void vr_session_set_manual_control_scene_active(bool active);
+void vr_session_set_manual_control_hand(int hand);
+void vr_session_set_manual_control_cylinder(bool visible, const float position[3],
+                                            const float orientation_xyzw[4]);
 void vr_session_set_video_view(float yaw_degrees, float pitch_degrees, float camera_fov_degrees);
 void vr_session_set_image_zoom(float zoom_scale);
 void vr_session_set_flat_perspective_world_orientation(const float orientation_xyzw[4], bool enabled);

@@ -2234,25 +2234,41 @@ namespace
         if (g_mouse_captured[1]) buttons |= 2;
         if (g_mouse_captured[2]) buttons |= 4;
 
-        const float movement_threshold = detect_vr_text_fields && g_mouse_captured[0]
+        constexpr double kVrClickDragThresholdPixels = 24.0;
+        const bool vr_left_drag_candidate = detect_vr_text_fields &&
+            g_vr_page_mouse_drag_active && g_mouse_captured[0];
+        const double vr_drag_dx = page_x - g_vr_page_mouse_drag_start_x;
+        const double vr_drag_dy = page_y - g_vr_page_mouse_drag_start_y;
+        const bool vr_drag_threshold_crossed = vr_left_drag_candidate &&
+            (vr_drag_dx * vr_drag_dx + vr_drag_dy * vr_drag_dy) >=
+                kVrClickDragThresholdPixels * kVrClickDragThresholdPixels;
+        const bool begin_vr_drag = vr_drag_threshold_crossed && !g_vr_page_mouse_drag_moved;
+        const float movement_threshold = vr_left_drag_candidate && g_vr_page_mouse_drag_moved
             ? 0.05f : 0.5f;
-        if (mouse_valid &&
-            (std::fabs(mouse.x - g_last_mouse_x) >= movement_threshold ||
-             std::fabs(mouse.y - g_last_mouse_y) >= movement_threshold))
+        const bool pointer_moved =
+            std::fabs(mouse.x - g_last_mouse_x) >= movement_threshold ||
+            std::fabs(mouse.y - g_last_mouse_y) >= movement_threshold;
+        const bool allow_pointer_move = !vr_left_drag_candidate ||
+            g_vr_page_mouse_drag_moved || vr_drag_threshold_crossed;
+
+        if (mouse_valid)
         {
 
-            const char* move_button = (buttons & 1) != 0 ? "left" :
-                ((buttons & 2) != 0 ? "right" :
-                ((buttons & 4) != 0 ? "middle" : "none"));
-            const bool queued = cdp_client_dispatch_mouse_event(
-                "mouseMoved", page_x, page_y, move_button, buttons,
-                buttons != 0 ? 1 : 0, modifiers);
-            if (detect_vr_text_fields && g_vr_page_mouse_drag_active &&
-                (buttons & 1) != 0 && queued)
+            if (allow_pointer_move && (begin_vr_drag || pointer_moved))
             {
 
-                g_vr_page_mouse_drag_moved = true;
-                ++g_vr_page_mouse_drag_move_events;
+                const char* move_button = (buttons & 1) != 0 ? "left" :
+                    ((buttons & 2) != 0 ? "right" :
+                    ((buttons & 4) != 0 ? "middle" : "none"));
+                const bool queued = cdp_client_dispatch_mouse_event(
+                    "mouseMoved", page_x, page_y, move_button, buttons,
+                    buttons != 0 ? 1 : 0, modifiers);
+                if (vr_left_drag_candidate && (buttons & 1) != 0 && queued)
+                {
+
+                    g_vr_page_mouse_drag_moved = true;
+                    ++g_vr_page_mouse_drag_move_events;
+                }
             }
 
             g_last_mouse_x = mouse.x;
@@ -2276,9 +2292,17 @@ namespace
 
                 const int down_buttons = buttons | button_masks[i];
                 const int click_count = ImGui::IsMouseDoubleClicked(button) ? 2 : 1;
+                const bool hover_queued = cdp_client_dispatch_mouse_event(
+                    "mouseMoved", page_x, page_y, "none", buttons, 0, modifiers);
                 const bool queued = cdp_client_dispatch_mouse_event(
                     "mousePressed", page_x, page_y, cdp_buttons[i], down_buttons,
                     click_count, modifiers);
+                if (!hover_queued && detect_vr_text_fields)
+                {
+
+                    app_log("browser", "VR webpage pointer hover update could not be queued before press at %.1f, %.1f",
+                            page_x, page_y);
+                }
 
                 if (queued)
                 {
@@ -2311,8 +2335,15 @@ namespace
             {
 
                 const int up_buttons = buttons & ~button_masks[i];
+                const bool preserve_vr_click_position = detect_vr_text_fields &&
+                    button == ImGuiMouseButton_Left && g_vr_page_mouse_drag_active &&
+                    !g_vr_page_mouse_drag_moved;
+                const double release_x = preserve_vr_click_position
+                    ? g_vr_page_mouse_drag_start_x : page_x;
+                const double release_y = preserve_vr_click_position
+                    ? g_vr_page_mouse_drag_start_y : page_y;
                 const bool queued = cdp_client_dispatch_mouse_event(
-                    "mouseReleased", page_x, page_y, cdp_buttons[i], up_buttons,
+                    "mouseReleased", release_x, release_y, cdp_buttons[i], up_buttons,
                     1, modifiers);
                 g_mouse_captured[i] = false;
                 buttons = up_buttons;

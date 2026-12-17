@@ -512,6 +512,8 @@ void powershot_set_motors(int motor1, int motor2)
     g_video_motor1_enabled = 0;
     g_video_motor2_enabled = 0;
 
+    motor1 = (motor1 * g_max_intensity + 50) / 100;
+    motor2 = (motor2 * g_max_intensity + 50) / 100;
     g_motor1 = map_motor_level(motor1);
     g_motor2 = map_motor_level(motor2);
 

@@ -12,6 +12,15 @@
  * in 12.5-percent increments. The framebuffer and browser capture remain capped at four
  * times baseline. Controller hit testing uses the expanded logical canvas dimensions.
  *
+ * MANUAL DEVICE CONTROL
+ * ---------------------
+ * Steam Frame selection uses left D-pad Left or right X; Oculus Touch compatibility uses
+ * left X or right A because those are the buttons exposed by that controller profile.
+ * The selected controller owns device output until manual mode is deselected; grip gates
+ * movement while the blue cylinder remains visible. Wrist yaw and pitch drive PowerShot,
+ * wrist twist drives PowerBlow, and vertical hand travel moves the cylinder and Keon.
+ * Device I/O remains owned by the device worker threads.
+ *
  * Notes:
  * - Rendering uses the application's OpenGL context and must follow the
  *   documented per-frame order relative to the desktop ImGui context.
@@ -29,6 +38,11 @@
 #include "ui/ui_desktop.h"
 #include "browser/browser_view.h"
 #include "browser/vr_keyboard_layout.h"
+#include "app/script_playback.h"
+#include "devices/keon2/keon2_engine.h"
+#include "devices/powershot/powershot_engine.h"
+#include "devices/powerblow/powerblow_engine.h"
+#include "net/live_input.h"
 
 #include <algorithm>
 #include <chrono>
@@ -92,9 +106,12 @@ bool g_last_keyboard_mouse_down = false;
 bool g_previous_keyboard_active = false;
 
 bool g_browser_pointer_drag_captured = false;
+bool g_browser_pointer_drag_moved = false;
 int g_browser_pointer_drag_hand = -1;
 float g_browser_pointer_drag_x = 0.0f;
 float g_browser_pointer_drag_y = 0.0f;
+float g_browser_pointer_drag_start_x = 0.0f;
+float g_browser_pointer_drag_start_y = 0.0f;
 bool g_pointer_filter_initialized = false;
 bool g_pointer_hand_initialized = false;
 bool g_last_pointer_left_hand = false;
@@ -128,6 +145,27 @@ float g_last_drag_yaw = 0.0f;
 float g_last_drag_pitch = 0.0f;
 bool g_video_view_drag_head_relative = false;
 
+int g_manual_selected_hand = -1;
+bool g_manual_previous_toggle[2] = {false, false};
+bool g_manual_engaged = false;
+bool g_manual_blocked = false;
+bool g_manual_cylinder_initialized = false;
+float g_manual_reference_position[3] = {};
+float g_manual_reference_orientation[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+float g_manual_smoothed_keon_delta = 0.0f;
+float g_manual_last_raw_keon_delta = 0.0f;
+std::chrono::steady_clock::time_point g_manual_last_pose_update = {};
+int g_manual_keon_base_position = 50;
+int g_manual_last_keon_position = -1;
+int g_manual_fast_motion_direction = 0;
+int g_manual_fast_endpoint = -1;
+std::chrono::steady_clock::time_point g_manual_fast_motion_until = {};
+int g_manual_last_powershot_motor1 = -1;
+int g_manual_last_powershot_motor2 = -1;
+int g_manual_last_powerblow_position = -1;
+std::chrono::steady_clock::time_point g_manual_last_powershot_update = {};
+std::chrono::steady_clock::time_point g_manual_last_powerblow_update = {};
+
 bool g_browser_panel_positioning = false;
 int g_browser_panel_positioning_hand = -1;
 float g_browser_positioning_depth_m = 1.8f;
@@ -138,6 +176,7 @@ constexpr float kBrowserPanelMaxScale = 8.0f;
 constexpr float kBrowserFramebufferMaxScale = 4.0f;
 constexpr float kBrowserResolutionStep = 0.125f;
 constexpr float kBrowserResolutionDragDistanceMeters = 0.12f;
+constexpr float kBrowserPointerDragActivationDistanceMeters = 0.025f;
 constexpr float kBrowserResolutionHandleRadius = 58.0f;
 float g_browser_resolution_scale = 1.0f;
 bool g_browser_resolution_dragging = false;
@@ -1301,6 +1340,390 @@ bool create_keyboard_context(void)
     return ok;
 }
 
+void manual_control_set_enabled(bool enabled)
+{
+
+    if (enabled)
+    {
+
+        script_playback_set_manual_control_active(true);
+        live_input::set_manual_override_active(true);
+        keon2_script_suspend();
+        if (powershot_is_connected())
+        {
+
+            powershot_set_motors(0, 0);
+        }
+        if (powerblow_is_connected())
+        {
+
+            powerblow_set_keon_position(100);
+        }
+    }
+    else
+    {
+
+        script_playback_set_manual_control_active(false);
+        live_input::set_manual_override_active(false);
+    }
+}
+
+void manual_control_show_idle_cylinder(const VrControllerInputState& hand)
+{
+
+    if (g_manual_cylinder_initialized) return;
+
+    const float* position = hand.grip_pose_valid ? hand.grip_position :
+                            hand.aim_pose_valid ? hand.aim_position : nullptr;
+    if (!position) return;
+
+    const float orientation[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    vr_session_set_manual_control_cylinder(true, position, orientation);
+    g_manual_cylinder_initialized = true;
+}
+
+void manual_control_release(void)
+{
+
+    g_manual_smoothed_keon_delta = 0.0f;
+    g_manual_last_raw_keon_delta = 0.0f;
+    g_manual_last_pose_update = {};
+    g_manual_fast_motion_direction = 0;
+    g_manual_fast_endpoint = -1;
+    g_manual_fast_motion_until = {};
+    if (!g_manual_engaged)
+    {
+
+        return;
+    }
+
+    keon2_manual_stop();
+    if (!live_input::is_active())
+    {
+
+        Keon2Stats keon_stats = {};
+        keon2_get_stats(&keon_stats);
+        if (keon_stats.connected && keon_stats.enabled)
+        {
+
+            int hold_position = keon2_get_last_position();
+            if (hold_position < 0) hold_position = g_manual_last_keon_position;
+            if (hold_position >= 0)
+            {
+
+                keon2_move(hold_position, keon2_speed_byte(1, 60));
+            }
+        }
+        if (powershot_is_connected())
+        {
+
+            powershot_set_motors(0, 0);
+        }
+        if (powerblow_is_connected())
+        {
+
+            powerblow_set_keon_position(100);
+        }
+    }
+
+    g_manual_engaged = false;
+    g_manual_last_keon_position = -1;
+    g_manual_last_powershot_motor1 = -1;
+    g_manual_last_powershot_motor2 = -1;
+    g_manual_last_powerblow_position = -1;
+    g_manual_last_powershot_update = {};
+    g_manual_last_powerblow_update = {};
+}
+
+void manual_control_begin(const VrControllerInputState& hand)
+{
+
+    if (!hand.grip_pose_valid) return;
+    if (live_input::is_active() || script_playback_live_input_active())
+    {
+
+        if (!g_manual_blocked)
+        {
+
+            app_log("vr_ui", "VR manual control not engaged because another live-input source owns the devices");
+        }
+        g_manual_blocked = true;
+        return;
+    }
+
+    std::copy(hand.grip_position, hand.grip_position + 3, g_manual_reference_position);
+    std::copy(hand.grip_orientation, hand.grip_orientation + 4, g_manual_reference_orientation);
+    normalize_quaternion(g_manual_reference_orientation);
+    g_manual_smoothed_keon_delta = 0.0f;
+    g_manual_last_raw_keon_delta = 0.0f;
+    g_manual_last_pose_update = std::chrono::steady_clock::now();
+    g_manual_fast_motion_direction = 0;
+    g_manual_fast_endpoint = -1;
+    g_manual_fast_motion_until = {};
+
+    const int last_position = keon2_get_last_position();
+    g_manual_keon_base_position = std::clamp(last_position >= 0 ? last_position : 50, 0, 100);
+    g_manual_last_keon_position = -1;
+    g_manual_last_powershot_motor1 = -1;
+    g_manual_last_powershot_motor2 = -1;
+    g_manual_last_powerblow_position = -1;
+    g_manual_last_powershot_update = {};
+    g_manual_last_powerblow_update = {};
+
+    keon2_clock(0, 0);
+    keon2_manual_start();
+    g_manual_engaged = true;
+    app_log("vr_ui", "VR manual control engaged from %s controller at Keon position %d",
+            g_manual_selected_hand == 0 ? "left" : "right", g_manual_keon_base_position);
+}
+
+float manual_control_angle_level(float angle_degrees)
+{
+
+    constexpr float kDeadZoneDegrees = 3.0f;
+    constexpr float kFullScaleDegrees = 35.0f;
+    const float magnitude = std::fabs(angle_degrees);
+    if (magnitude <= kDeadZoneDegrees) return 0.0f;
+    return std::clamp((magnitude - kDeadZoneDegrees) /
+                      (kFullScaleDegrees - kDeadZoneDegrees), 0.0f, 1.0f) * 100.0f;
+}
+
+void manual_control_update(const VrSessionInputState& input)
+{
+
+    const VrControllerInputState* hands[] = {&input.left, &input.right};
+    for (int hand = 0; hand < 2; ++hand)
+    {
+
+        const bool toggle_down = hands[hand]->manual_toggle_down;
+        if (toggle_down && !g_manual_previous_toggle[hand])
+        {
+
+            if (g_manual_selected_hand == hand)
+            {
+
+                manual_control_release();
+                manual_control_set_enabled(false);
+                g_manual_blocked = false;
+                g_manual_selected_hand = -1;
+                g_manual_cylinder_initialized = false;
+                app_log("vr_ui", "VR manual control deselected");
+            }
+            else
+            {
+
+                manual_control_release();
+                g_manual_blocked = false;
+                g_manual_selected_hand = hand;
+                manual_control_set_enabled(true);
+                g_manual_cylinder_initialized = false;
+                app_log("vr_ui", "VR manual control selected on %s controller; hold grip to engage",
+                        hand == 0 ? "left" : "right");
+            }
+        }
+        g_manual_previous_toggle[hand] = toggle_down;
+    }
+
+    vr_session_set_manual_control_hand(g_manual_selected_hand);
+
+    if (g_manual_selected_hand < 0)
+    {
+
+        vr_session_set_manual_control_scene_active(false);
+        vr_session_set_manual_control_cylinder(false, nullptr, nullptr);
+        return;
+    }
+
+    vr_session_set_manual_control_scene_active(true);
+    const VrControllerInputState& hand = *hands[g_manual_selected_hand];
+    manual_control_show_idle_cylinder(hand);
+    if (!hand.grip_down)
+    {
+
+        manual_control_release();
+        g_manual_blocked = false;
+        return;
+    }
+    if (!hand.grip_pose_valid || g_manual_blocked)
+    {
+
+        manual_control_release();
+        return;
+    }
+
+    if (!g_manual_engaged)
+    {
+
+        manual_control_begin(hand);
+        if (!g_manual_engaged)
+        {
+
+            return;
+        }
+    }
+
+    if (live_input::is_active())
+    {
+
+        manual_control_release();
+        g_manual_blocked = true;
+        return;
+    }
+
+    constexpr float kKeonTravelLimit = 0.0762f;
+    const float raw_keon_delta = std::clamp(
+        hand.grip_position[1] - g_manual_reference_position[1],
+        -kKeonTravelLimit, kKeonTravelLimit);
+    const auto now = std::chrono::steady_clock::now();
+    const float pose_delta_seconds = static_cast<float>(std::clamp(
+        std::chrono::duration<double>(now - g_manual_last_pose_update).count(),
+        0.001, 0.05));
+    const float raw_keon_step = raw_keon_delta - g_manual_last_raw_keon_delta;
+    const float raw_keon_speed = std::fabs(raw_keon_step) / pose_delta_seconds;
+    g_manual_last_raw_keon_delta = raw_keon_delta;
+    g_manual_last_pose_update = now;
+
+    const float keon_filter_error = raw_keon_delta - g_manual_smoothed_keon_delta;
+    if (raw_keon_delta >= kKeonTravelLimit - 0.0001f)
+    {
+
+        g_manual_smoothed_keon_delta = kKeonTravelLimit;
+    }
+    else if (raw_keon_delta <= -kKeonTravelLimit + 0.0001f)
+    {
+
+        g_manual_smoothed_keon_delta = -kKeonTravelLimit;
+    }
+    else if (std::fabs(keon_filter_error) > 0.001f)
+    {
+
+        const float filter_time_constant = raw_keon_speed >= 0.20f ? 0.008f : 0.025f;
+        const float filter_alpha = 1.0f - std::exp(-pose_delta_seconds / filter_time_constant);
+        g_manual_smoothed_keon_delta += keon_filter_error * filter_alpha;
+    }
+    const float keon_vertical_delta = g_manual_smoothed_keon_delta;
+
+    const float inverse_reference[4] = {
+        -g_manual_reference_orientation[0],
+        -g_manual_reference_orientation[1],
+        -g_manual_reference_orientation[2],
+        g_manual_reference_orientation[3]
+    };
+    float relative_orientation[4] = {};
+    quaternion_multiply(inverse_reference, hand.grip_orientation, relative_orientation);
+    normalize_quaternion(relative_orientation);
+
+    float wrist_yaw_degrees = 0.0f;
+    float wrist_pitch_degrees = 0.0f;
+    get_orientation_aim_angles(relative_orientation, &wrist_yaw_degrees, &wrist_pitch_degrees);
+
+    const float cylinder_position[3] = {
+        g_manual_reference_position[0],
+        g_manual_reference_position[1] + keon_vertical_delta,
+        g_manual_reference_position[2]
+    };
+    constexpr float kDegreesToRadians = 0.01745329251994329577f;
+    const float cylinder_yaw_half_angle = wrist_yaw_degrees * kDegreesToRadians * 0.5f;
+    const float cylinder_orientation[4] = {
+        0.0f,
+        std::sin(cylinder_yaw_half_angle),
+        0.0f,
+        std::cos(cylinder_yaw_half_angle)
+    };
+    vr_session_set_manual_control_cylinder(true, cylinder_position, cylinder_orientation);
+
+    const int keon_target = std::clamp(static_cast<int>(std::lround(
+        ((keon_vertical_delta / kKeonTravelLimit) + 1.0f) * 50.0f)), 0, 100);
+    const int raw_motion_direction = raw_keon_step > 0.0f ? 1 :
+                                     raw_keon_step < 0.0f ? -1 : 0;
+    if (raw_keon_speed >= 0.30f && std::fabs(raw_keon_step) >= 0.004f)
+    {
+
+        g_manual_fast_motion_direction = raw_motion_direction;
+        g_manual_fast_motion_until = now + std::chrono::milliseconds(250);
+    }
+
+    const int fast_endpoint = keon_target >= 96 ? 100 :
+                              keon_target <= 4 ? 0 : -1;
+    const bool fast_motion_recent = now <= g_manual_fast_motion_until;
+    const bool moving_toward_endpoint =
+        (fast_endpoint == 100 && g_manual_fast_motion_direction > 0) ||
+        (fast_endpoint == 0 && g_manual_fast_motion_direction < 0);
+
+    if (g_manual_fast_endpoint >= 0 &&
+        std::abs(keon_target - g_manual_fast_endpoint) > 4)
+    {
+
+        g_manual_fast_endpoint = -1;
+    }
+
+    if (fast_endpoint >= 0 && fast_motion_recent && moving_toward_endpoint)
+    {
+
+        if (g_manual_fast_endpoint != fast_endpoint)
+        {
+
+            keon2_manual_move_fast(fast_endpoint);
+            g_manual_fast_endpoint = fast_endpoint;
+        }
+    }
+    else if (g_manual_fast_endpoint < 0)
+    {
+
+        Keon2Stats keon_stats = {};
+        keon2_get_stats(&keon_stats);
+        if (keon_stats.connected && keon_stats.enabled)
+        {
+
+            keon2_manual_set_position(keon_target);
+        }
+    }
+    g_manual_last_keon_position = keon_target;
+
+    const int yaw_left_level = static_cast<int>(std::lround(
+        manual_control_angle_level(std::max(-wrist_yaw_degrees, 0.0f))));
+    const int yaw_right_level = static_cast<int>(std::lround(
+        manual_control_angle_level(std::max(wrist_yaw_degrees, 0.0f))));
+    const int pitch_level = static_cast<int>(std::lround(
+        manual_control_angle_level(wrist_pitch_degrees)));
+    const int motor1 = std::max(yaw_left_level, pitch_level);
+    const int motor2 = std::max(yaw_right_level, pitch_level);
+    if (powershot_is_connected() &&
+        (motor1 != g_manual_last_powershot_motor1 || motor2 != g_manual_last_powershot_motor2) &&
+        (g_manual_last_powershot_update == std::chrono::steady_clock::time_point{} ||
+         now - g_manual_last_powershot_update >= std::chrono::milliseconds(40)))
+    {
+
+        powershot_set_motors(motor1, motor2);
+        g_manual_last_powershot_motor1 = motor1;
+        g_manual_last_powershot_motor2 = motor2;
+        g_manual_last_powershot_update = now;
+    }
+
+    const float twist_length = std::sqrt(relative_orientation[2] * relative_orientation[2] +
+                                         relative_orientation[3] * relative_orientation[3]);
+    float twist_angle = 0.0f;
+    if (twist_length > 0.00001f)
+    {
+
+        twist_angle = 2.0f * std::atan2(relative_orientation[2] / twist_length,
+                                       relative_orientation[3] / twist_length);
+    }
+    constexpr float kMaxTwistRadians = 0.78539816339f;
+    const int powerblow_position = std::clamp(100 - static_cast<int>(std::lround(
+        std::clamp(std::fabs(twist_angle) / kMaxTwistRadians, 0.0f, 1.0f) * 100.0f)), 0, 100);
+    if (powerblow_is_connected() &&
+        powerblow_position != g_manual_last_powerblow_position &&
+        (g_manual_last_powerblow_update == std::chrono::steady_clock::time_point{} ||
+         now - g_manual_last_powerblow_update >= std::chrono::milliseconds(40)))
+    {
+
+        powerblow_set_keon_position(powerblow_position);
+        g_manual_last_powerblow_position = powerblow_position;
+        g_manual_last_powerblow_update = now;
+    }
+}
+
 void render_keyboard_overlay(double delta_time, bool pointer_visible,
                              float pointer_x, float pointer_y, bool pointer_pressed)
 {
@@ -1392,6 +1815,15 @@ void vr_ui_render(void)
     if (!session_running)
     {
 
+        manual_control_release();
+        manual_control_set_enabled(false);
+        vr_session_set_manual_control_scene_active(false);
+        vr_session_set_manual_control_cylinder(false, nullptr, nullptr);
+        g_manual_selected_hand = -1;
+        g_manual_cylinder_initialized = false;
+        g_manual_previous_toggle[0] = false;
+        g_manual_previous_toggle[1] = false;
+        g_manual_blocked = false;
         browser_view_set_capture_visible(browser_view_is_panel_visible());
         end_video_view_drag();
         end_browser_panel_positioning();
@@ -1584,6 +2016,7 @@ void vr_ui_render(void)
 
     VrSessionInputState input = {};
     vr_session_get_input_state(&input);
+    manual_control_update(input);
 
     const VideoFormat current_video_format = video_format_get();
     const MediaPlayerState& current_player_state = media_player_get_state();
@@ -1762,6 +2195,7 @@ void vr_ui_render(void)
         end_browser_panel_positioning();
         end_browser_resolution_resize();
         g_browser_pointer_drag_captured = false;
+        g_browser_pointer_drag_moved = false;
         g_browser_pointer_drag_hand = -1;
         g_browser_resolution_hover_corner = 0;
         g_pending_scroll_delta = 0.0f;
@@ -1985,6 +2419,7 @@ void vr_ui_render(void)
     {
 
         g_browser_pointer_drag_captured = false;
+        g_browser_pointer_drag_moved = false;
         g_browser_pointer_drag_hand = -1;
         g_suppress_panel_trigger_until_release = true;
     }
@@ -2189,10 +2624,13 @@ void vr_ui_render(void)
     {
 
         g_browser_pointer_drag_captured = true;
+        g_browser_pointer_drag_moved = false;
         g_browser_pointer_drag_hand = active_hand_index;
         g_browser_pointer_drag_x = raw_pointer_x;
         g_browser_pointer_drag_y = raw_pointer_y;
-        app_log("vr_ui", "Browser pointer drag captured (%s controller)",
+        g_browser_pointer_drag_start_x = raw_pointer_x;
+        g_browser_pointer_drag_start_y = raw_pointer_y;
+        app_log("vr_ui", "Browser pointer press captured (%s controller)",
                 active_hand_index == 0 ? "left" : "right");
     }
 
@@ -2210,6 +2648,20 @@ void vr_ui_render(void)
 
             g_browser_pointer_drag_x = drag_x;
             g_browser_pointer_drag_y = drag_y;
+            const float drag_dx = drag_x - g_browser_pointer_drag_start_x;
+            const float drag_dy = drag_y - g_browser_pointer_drag_start_y;
+            const float drag_threshold_pixels = std::max(
+                8.0f, kBrowserPointerDragActivationDistanceMeters *
+                    panel_canvas_width_px() / panel_world_width_m());
+            if (!g_browser_pointer_drag_moved &&
+                drag_dx * drag_dx + drag_dy * drag_dy >=
+                    drag_threshold_pixels * drag_threshold_pixels)
+            {
+
+                g_browser_pointer_drag_moved = true;
+                app_log("vr_ui", "Browser pointer drag activated after %.1f logical pixels",
+                        std::sqrt(drag_dx * drag_dx + drag_dy * drag_dy));
+            }
         }
         raw_pointer_x = g_browser_pointer_drag_x;
         raw_pointer_y = g_browser_pointer_drag_y;
@@ -2228,7 +2680,8 @@ void vr_ui_render(void)
         g_pointer_fast_motion_was_active = false;
         g_pointer_catchup_active = false;
     }
-    else if (g_browser_pointer_drag_captured && browser_page_active && !keyboard_active)
+    else if (g_browser_pointer_drag_captured && g_browser_pointer_drag_moved &&
+             browser_page_active && !keyboard_active)
     {
 
         g_smoothed_pointer_x = raw_pointer_x;
@@ -2292,6 +2745,26 @@ void vr_ui_render(void)
             g_smoothed_pointer_y += dy * alpha;
         }
     }
+    if (browser_page_active && g_panel_visible && !keyboard_active && pointer_hit &&
+        active_pressed_edge && active_hand->trigger_down && !g_suppress_panel_trigger_until_release &&
+        !g_browser_panel_positioning && !g_browser_resolution_dragging)
+    {
+
+        const float pointer_offset_x = raw_pointer_x - g_smoothed_pointer_x;
+        const float pointer_offset_y = raw_pointer_y - g_smoothed_pointer_y;
+        const float pointer_offset = std::sqrt(
+            pointer_offset_x * pointer_offset_x + pointer_offset_y * pointer_offset_y);
+        app_log("vr_ui", "Browser click pointer aligned to ray: raw=(%.1f, %.1f) smoothed=(%.1f, %.1f) offset=%.1f px",
+                raw_pointer_x, raw_pointer_y, g_smoothed_pointer_x, g_smoothed_pointer_y,
+                pointer_offset);
+        g_smoothed_pointer_x = raw_pointer_x;
+        g_smoothed_pointer_y = raw_pointer_y;
+        g_last_raw_pointer_x = raw_pointer_x;
+        g_last_raw_pointer_y = raw_pointer_y;
+        g_pointer_fast_motion_was_active = false;
+        g_pointer_catchup_active = false;
+    }
+
     const float pointer_x = g_smoothed_pointer_x;
     const float pointer_y = g_smoothed_pointer_y;
     const bool mouse_down = !keyboard_active && g_panel_visible && pointer_hit && active_hand->trigger_down &&
@@ -2342,6 +2815,7 @@ void vr_ui_render(void)
 
         app_log("vr_ui", "Browser pointer drag released");
         g_browser_pointer_drag_captured = false;
+        g_browser_pointer_drag_moved = false;
         g_browser_pointer_drag_hand = -1;
     }
 
@@ -2521,6 +2995,18 @@ void vr_ui_render(void)
 void vr_ui_shutdown(void)
 {
 
+    manual_control_release();
+    manual_control_set_enabled(false);
+    g_browser_pointer_drag_captured = false;
+    g_browser_pointer_drag_moved = false;
+    g_browser_pointer_drag_hand = -1;
+    vr_session_set_manual_control_scene_active(false);
+    vr_session_set_manual_control_cylinder(false, nullptr, nullptr);
+    g_manual_selected_hand = -1;
+    g_manual_cylinder_initialized = false;
+    g_manual_previous_toggle[0] = false;
+    g_manual_previous_toggle[1] = false;
+    g_manual_blocked = false;
     resume_video_after_hidden_menu();
     g_visibility_initialized = false;
     g_session_was_running = false;

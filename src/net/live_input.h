@@ -29,6 +29,9 @@
  * get_status() / is_active()
  *   Read a copied status snapshot or the current live-control-active flag. These are
  *   queries only; they do not change command ownership.
+ * set_manual_override_active(active)
+ *   Gives VR manual mode priority over queued and incoming LinearCmd events while
+ *   keeping the Buttplug connection alive. Commands are accepted again on release.
  *
  * set_latency_trim_ms(milliseconds) / get_latency_trim_ms()
  *   Adjust the live command timing trim. Positive trim shortens the requested segment
@@ -73,6 +76,7 @@ void shutdown();
 
 Status get_status();
 bool is_active();
+void set_manual_override_active(bool active);
 void set_latency_trim_ms(int milliseconds);
 int get_latency_trim_ms();
 

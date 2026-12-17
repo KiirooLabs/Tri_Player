@@ -27,6 +27,18 @@
  *   to the device range; the pending manual command is latest-wins rather than an
  *   unbounded queue, so stale UI slider values do not build up behind BLE latency.
  *
+ * keon2_manual_start() / keon2_manual_stop()
+ *   Start or stop a live position-action sequence on the device worker.
+ *
+ * keon2_manual_set_position(position)
+ *   Append a timestamped live target to the Funscript scheduler. The engine
+ *   uses the same onset compensation, travel-time model, interpolation, and
+ *   streaming behavior used by script playback.
+ *
+ * keon2_manual_move_fast(position)
+ *   Issue one maximum-speed endpoint move and pause live sequence scheduling
+ *   until the requested position moves away from that endpoint.
+ *
  * keon2_set_position_range(minimum, maximum)
  *   Map incoming 0-100 positions into the selected physical Keon travel range.
  *   Hold and calibration commands bypass the range so they can reach true endpoints.
@@ -119,6 +131,10 @@ void keon2_disconnect(void);
 
 
 void keon2_move(int pos, int speed_byte);
+void keon2_manual_start(void);
+void keon2_manual_stop(void);
+void keon2_manual_set_position(int position);
+void keon2_manual_move_fast(int position);
 void keon2_set_position_range(int minimum, int maximum);
 void keon2_get_position_range(int *minimum, int *maximum);
 int  keon2_position_distance(int position_a, int position_b);
